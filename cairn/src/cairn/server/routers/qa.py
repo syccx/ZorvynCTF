@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from cairn.server import qa as qa_service
@@ -39,6 +42,70 @@ def ask_challenge_question(challenge_id: str, body: AskRequest):
         raise HTTPException(404, "Challenge not found")
     except qa_service.QaError as exc:
         raise HTTPException(502, f"模型调用失败：{exc}")
+
+
+@router.post("/challenges/{challenge_id}/ask/stream")
+def ask_challenge_question_stream(challenge_id: str, body: AskRequest):
+    """Same as POST /ask but streams the answer token-by-token as SSE events:
+
+    data: {"type":"delta","text":"..."}  (repeated)
+    data: {"type":"done","model":"..."}  (answer persisted before this)
+    data: {"type":"error","message":"..."}  (nothing persisted)
+    """
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(422, "Question must not be blank")
+    with get_conn() as conn:
+        _challenge_or_404(conn, challenge_id)
+
+    def sse_event(payload: dict) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def sse():
+        try:
+            prompt = qa_service.gather_prompt(challenge_id, question)
+        except LookupError:
+            yield sse_event({"type": "error", "message": "challenge not found"})
+            return
+        answer_parts: list[str] = []
+        model = ""
+        errors: list[str] = []
+        for label, env in writeup_service._llm_candidates():
+            try:
+                if env.get("ANTHROPIC_MODEL") and (
+                    env.get("ANTHROPIC_BASE_URL") or env.get("ANTHROPIC_LOCAL_BASE_URL")
+                ):
+                    for delta in qa_service.iter_anthropic_stream(env, prompt, qa_service.QA_TIMEOUT):
+                        answer_parts.append(delta)
+                        yield sse_event({"type": "delta", "text": delta})
+                else:
+                    # Non-Anthropic wire (codex chat/completions): single-shot,
+                    # surfaced as one delta.
+                    text = writeup_service.call_worker_llm(env, prompt, timeout=qa_service.QA_TIMEOUT)
+                    answer_parts.append(text)
+                    yield sse_event({"type": "delta", "text": text})
+                model = label
+                break
+            except Exception as exc:  # noqa: BLE001 — any provider failure falls through
+                if answer_parts:
+                    # Mid-stream failure after partial output: report it; the
+                    # partial answer is shown but not persisted.
+                    yield sse_event({"type": "error", "message": str(exc)[:200]})
+                    return
+                errors.append(f"{label}: {str(exc)[:200]}")
+        if not answer_parts:
+            detail = "；".join(errors[-2:]) if errors else "没有已启用的模型 worker"
+            yield sse_event({"type": "error", "message": detail})
+            return
+        answer = "".join(answer_parts)
+        qa_service.persist_qa(challenge_id, question, answer, model)
+        yield sse_event({"type": "done", "model": model})
+
+    return StreamingResponse(
+        sse(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/challenges/{challenge_id}/qa")

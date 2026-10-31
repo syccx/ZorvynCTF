@@ -111,3 +111,52 @@ def test_clear_qa_history(client: TestClient, monkeypatch) -> None:
 
     assert client.delete(f"/challenges/{challenge_id}/qa").status_code == 204
     assert client.get(f"/challenges/{challenge_id}/qa").json() == []
+
+
+def test_ask_stream_deltas_persist_and_finish(client: TestClient, monkeypatch) -> None:
+    import json as _json
+
+    challenge_id = _create_challenge(client)
+    monkeypatch.setattr(
+        qa_service.writeup_service,
+        "_llm_candidates",
+        lambda: [("GLM(glm-5.3-flash)", {"ANTHROPIC_BASE_URL": "http://x", "ANTHROPIC_MODEL": "m"})],
+    )
+    monkeypatch.setattr(
+        qa_service,
+        "iter_anthropic_stream",
+        lambda env, prompt, timeout: iter(["先看 ", "题目描述。"]),
+    )
+
+    response = client.post(f"/challenges/{challenge_id}/ask/stream", json={"question": "从哪开始？"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+    events = [
+        _json.loads(line[5:])
+        for line in response.text.splitlines()
+        if line.startswith("data:")
+    ]
+    deltas = [e["text"] for e in events if e["type"] == "delta"]
+    assert deltas == ["先看 ", "题目描述。"]
+    assert events[-1] == {"type": "done", "model": "GLM(glm-5.3-flash)"}
+
+    history = client.get(f"/challenges/{challenge_id}/qa").json()
+    assert len(history) == 1
+    assert history[0]["answer"] == "先看 题目描述。"
+
+
+def test_ask_stream_error_when_no_worker(client: TestClient, monkeypatch) -> None:
+    import json as _json
+
+    challenge_id = _create_challenge(client)
+    monkeypatch.setattr(qa_service.writeup_service, "_llm_candidates", lambda: [])
+
+    response = client.post(f"/challenges/{challenge_id}/ask/stream", json={"question": "hi"})
+    events = [
+        _json.loads(line[5:])
+        for line in response.text.splitlines()
+        if line.startswith("data:")
+    ]
+    assert events[-1]["type"] == "error"
+    assert client.get(f"/challenges/{challenge_id}/qa").json() == []

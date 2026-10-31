@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { clockOf } from "@/lib/events";
-import { askChallenge, clearChallengeQa, fetchChallengeQa } from "@/lib/cairn";
+import { clearChallengeQa, fetchChallengeQa } from "@/lib/cairn";
 import { useLang } from "@/lib/i18n";
 
 // 沿用 WP 面板的 Markdown 风格，保持阅读一致。
@@ -71,14 +71,49 @@ export function QaPanel({ challengeId }: QaPanelProps) {
     setLive({ question: q, answer: "", model: "" });
     setQuestion("");
     try {
-      const result = await askChallenge(challengeId, q);
-      setLive(result);
+      // 流式端点：逐 token 更新气泡，完成后历史里会出现同一条，再切回历史视图。
+      const resp = await fetch(`/api/cairn/challenges/${challengeId}/ask/stream`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ question: q }),
+      });
+      if (!resp.ok || !resp.body) {
+        const detail = await resp.text().catch(() => "");
+        throw new Error(detail || `HTTP ${resp.status}`);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const chunks = buffer.split("\n\n");
+        buffer = chunks.pop() ?? "";
+        for (const chunk of chunks) {
+          const line = chunk.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          const event = JSON.parse(line.slice(5).trim());
+          if (event.type === "delta") {
+            setLive((prev) =>
+              prev ? { ...prev, answer: prev.answer + event.text } : prev
+            );
+          } else if (event.type === "done") {
+            setLive((prev) => (prev ? { ...prev, model: event.model ?? "" } : prev));
+          } else if (event.type === "error") {
+            throw new Error(event.message || "stream error");
+          }
+        }
+      }
       await mutate();
+      setLive(null);
     } catch (err) {
       toast.error(t("cd.qa.failed"), {
         description: err instanceof Error ? err.message : String(err),
       });
-      setLive(null);
+      // 已有部分流式文本则保留展示；空回答则收起气泡。
+      setLive((prev) => (prev && prev.answer ? prev : null));
+      await mutate();
     } finally {
       setPending(false);
     }
@@ -158,15 +193,25 @@ export function QaPanel({ challengeId }: QaPanelProps) {
                 </div>
                 <div className="flex justify-start">
                   <div className="max-w-[90%] rounded-lg rounded-bl-sm border border-border/60 bg-muted/30 px-3 py-2">
-                    {pending ? (
+                    {pending && !live.answer ? (
                       <p className="flex items-center gap-2 py-1 text-xs text-muted-foreground">
                         <Loader2 className="size-3.5 animate-spin" />
                         {t("cd.qa.thinking")}
                       </p>
                     ) : (
-                      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
-                        {live.answer}
-                      </ReactMarkdown>
+                      <>
+                        {live.model && !pending && (
+                          <div className="mb-1 flex items-center gap-2 font-mono text-[10px] text-muted-foreground/60">
+                            <span>{live.model}</span>
+                          </div>
+                        )}
+                        <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
+                          {live.answer}
+                        </ReactMarkdown>
+                        {pending && (
+                          <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-primary align-middle" />
+                        )}
+                      </>
                     )}
                   </div>
                 </div>

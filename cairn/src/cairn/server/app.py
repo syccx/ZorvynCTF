@@ -45,6 +45,9 @@ def _prune_events() -> None:
         deleted = conn.execute(
             "DELETE FROM events WHERE created_at < ?", (cutoff,)
         ).rowcount
+        # auto_vacuum=INCREMENTAL: hand the freed pages back to the OS instead
+        # of letting the file stay hollow after event churn.
+        conn.execute("PRAGMA incremental_vacuum")
     if deleted:
         log.info("housekeeping pruned %s events older than %s", deleted, cutoff)
 

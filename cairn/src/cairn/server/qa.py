@@ -52,8 +52,8 @@ def build_prompt(context: dict[str, Any], history: list[dict[str, str]], questio
     )
 
 
-def answer_question(challenge_id: str, question: str) -> dict[str, Any]:
-    """Ask the strongest enabled worker; persists and returns the Q&A pair."""
+def gather_prompt(challenge_id: str, question: str) -> str:
+    """Challenge context + recent Q&A history, rendered into one prompt."""
     with get_conn() as conn:
         row = conn.execute(
             "SELECT * FROM challenges WHERE id = ?", (challenge_id,)
@@ -70,8 +70,68 @@ def answer_question(challenge_id: str, question: str) -> dict[str, Any]:
             )
         ]
     history.reverse()
+    return build_prompt(context, history, question)
 
-    prompt = build_prompt(context, history, question)
+
+def persist_qa(challenge_id: str, question: str, answer: str, model: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO challenge_qa (challenge_id, question, answer, model, created_at) "
+            "VALUES (?,?,?,?,?)",
+            (challenge_id, question, answer, model, utcnow()),
+        )
+
+
+def iter_anthropic_stream(env: dict[str, str], prompt: str, timeout: tuple[float, float]):
+    """Yield text deltas from an Anthropic /v1/messages SSE stream.
+
+    Only text deltas are surfaced — reasoning models' thinking deltas are
+    intentionally skipped so the user sees prose, not chain-of-thought."""
+    import requests
+
+    anthropic_base = env.get("ANTHROPIC_LOCAL_BASE_URL") or env.get("ANTHROPIC_BASE_URL")
+    response = requests.post(
+        anthropic_base.rstrip("/") + "/v1/messages",
+        headers={
+            "Authorization": f"Bearer {env.get('ANTHROPIC_AUTH_TOKEN', '')}",
+            "anthropic-version": writeup_service.ANTHROPIC_VERSION,
+            "content-type": "application/json",
+        },
+        json={
+            "model": env["ANTHROPIC_MODEL"],
+            "max_tokens": writeup_service.MAX_TOKENS,
+            "stream": True,
+            "thinking": {"type": "disabled"},
+            "system": writeup_service.SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": prompt}],
+        },
+        timeout=timeout,
+        stream=True,
+    )
+    if response.status_code >= 300:
+        raise writeup_service.WriteupError(f"LLM API {response.status_code}: {response.text[:200]}")
+    for raw in response.iter_lines():
+        line = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else str(raw).strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            event = json.loads(data)
+        except ValueError:
+            continue
+        if event.get("type") == "content_block_delta":
+            delta = event.get("delta") or {}
+            if delta.get("type") == "text_delta" and delta.get("text"):
+                yield delta["text"]
+        elif event.get("type") == "error":
+            raise writeup_service.WriteupError(str(event.get("error"))[:200])
+
+
+def answer_question(challenge_id: str, question: str) -> dict[str, Any]:
+    """Ask the strongest enabled worker; persists and returns the Q&A pair."""
+    prompt = gather_prompt(challenge_id, question)
     answer = ""
     model = ""
     errors: list[str] = []
@@ -87,12 +147,7 @@ def answer_question(challenge_id: str, question: str) -> dict[str, Any]:
         detail = "；".join(errors[-2:]) if errors else "没有已启用的模型 worker"
         raise QaError(detail)
 
-    with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO challenge_qa (challenge_id, question, answer, model, created_at) "
-            "VALUES (?,?,?,?,?)",
-            (challenge_id, question, answer, model, utcnow()),
-        )
+    persist_qa(challenge_id, question, answer, model)
     return {"question": question, "answer": answer, "model": model}
 
 
