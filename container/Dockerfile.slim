@@ -1,0 +1,54 @@
+# Slim CTF worker image for networks where ghcr.io / github.com are unreliable.
+#
+# Same runtime contract as the full upstream image (kali user, claude CLI,
+# /home/kali/workspace with AGENTS.md + .agents), but only apt/pypi/npm
+# dependencies — no github release downloads, no multi-GB metapackages.
+# Missing tools can be `sudo apt install`ed at runtime inside the persistent
+# per-project container.
+#
+# Build (tag = the name dispatcher expects, zero config change):
+#   docker build -f container/Dockerfile.slim -t ghcr.io/oritera/cairn-worker-container:latest container/
+
+FROM --platform=amd64 kalilinux/kali-rolling:latest
+
+# http.kali.org 及部分镜像的 https/重定向链路会指向 Docker 内 DNS 解析不了的站
+# （如 mirrors.neusoft.edu.cn）。USTC 的 http 源实测直连 200、无重定向。
+RUN echo "deb http://mirrors.ustc.edu.cn/kali kali-rolling main contrib non-free non-free-firmware" \
+        > /etc/apt/sources.list
+
+# Core CTF toolset via kali repos (web recon / network / scripting).
+# --fix-missing 循环兜底：偶发的重定向 404/解析失败会在下一轮补齐。
+RUN apt-get -o Acquire::Retries=3 update && \
+    for i in 1 2 3 4 5; do \
+        apt-get -o Acquire::Retries=3 -y install --no-install-recommends --fix-missing \
+            nmap sqlmap gobuster dirsearch whatweb nikto \
+            netcat-openbsd socat iputils-ping traceroute dnsutils whois tcpdump \
+            curl wget jq git unzip zip file vim nano less ripgrep fd-find \
+            openssh-client sshpass ca-certificates sudo man-db \
+            python3 python3-pip python3-pwntools ruby perl gcc \
+        && break || sleep 3; \
+    done && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -s /bin/bash kali && \
+    echo "kali ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+USER kali
+
+# claude CLI via npmmirror (driver type claudecode is the default worker).
+RUN sudo npm install -g --registry=https://registry.npmmirror.com @anthropic-ai/claude-code@2.1.98
+
+# Python extras via tsinghua pypi mirror.
+RUN pip3 install --break-system-packages -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        requests httpx
+
+ENV TZ=Asia/Shanghai
+ENV PYTHONUNBUFFERED=1
+ENV CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+COPY ./.agents /home/kali/workspace/.agents
+COPY ./.agents /home/kali/workspace/.claude
+COPY ./AGENTS.md /home/kali/workspace/AGENTS.md
+COPY ./AGENTS.md /home/kali/workspace/CLAUDE.md
+
+WORKDIR /home/kali/workspace
+RUN git init

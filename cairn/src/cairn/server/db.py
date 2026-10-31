@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Generator
+
+DEFAULT_DB = Path.home() / ".local" / "share" / "cairn" / "cairn.db"
+
+_db_path: Path | None = None
+
+SCHEMA = """\
+CREATE TABLE IF NOT EXISTS settings (
+    intent_timeout INTEGER NOT NULL DEFAULT 15,
+    reason_timeout INTEGER NOT NULL DEFAULT 15
+);
+
+INSERT OR IGNORE INTO settings (rowid, intent_timeout, reason_timeout) VALUES (1, 15, 15);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    bootstrap_enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    reason_worker TEXT,
+    reason_trigger TEXT,
+    reason_started_at TEXT,
+    reason_last_heartbeat_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS facts (
+    id TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    description TEXT NOT NULL,
+    PRIMARY KEY (id, project_id)
+);
+
+CREATE TABLE IF NOT EXISTS intents (
+    id TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    to_fact_id TEXT,
+    description TEXT NOT NULL,
+    creator TEXT NOT NULL,
+    worker TEXT,
+    last_heartbeat_at TEXT,
+    created_at TEXT NOT NULL,
+    concluded_at TEXT,
+    PRIMARY KEY (id, project_id)
+);
+
+CREATE TABLE IF NOT EXISTS intent_sources (
+    intent_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    fact_id TEXT NOT NULL,
+    PRIMARY KEY (intent_id, project_id, fact_id),
+    FOREIGN KEY (intent_id, project_id) REFERENCES intents(id, project_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS hints (
+    id TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    creator TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (id, project_id)
+);
+
+CREATE TABLE IF NOT EXISTS counters (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT OR IGNORE INTO counters (name, value) VALUES ('project', 0);
+
+CREATE TABLE IF NOT EXISTS scoped_counters (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    value INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS worker_configs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    type TEXT NOT NULL,
+    task_types TEXT NOT NULL,
+    max_running INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 0,
+    env TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    runtime_json TEXT NOT NULL,
+    tasks_json TEXT NOT NULL,
+    container_json TEXT,
+    local_json TEXT,
+    common_env_json TEXT NOT NULL DEFAULT '{}',
+    config_version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    dispatch_last_poll_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    challenge_id TEXT,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_project_id ON events(project_id);
+CREATE INDEX IF NOT EXISTS idx_events_challenge_id ON events(challenge_id);
+
+CREATE TABLE IF NOT EXISTS competitions (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS challenges (
+    id TEXT PRIMARY KEY,
+    competition_id TEXT NOT NULL REFERENCES competitions(id) ON DELETE CASCADE,
+    project_id TEXT UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'misc',
+    difficulty INTEGER NOT NULL DEFAULT 0,
+    points INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    env_url TEXT NOT NULL DEFAULT '',
+    goal_text TEXT NOT NULL DEFAULT '',
+    solved_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS challenge_flags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    challenge_id TEXT NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    flag TEXT NOT NULL,
+    result TEXT NOT NULL DEFAULT 'pending',
+    source TEXT NOT NULL DEFAULT 'manual',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS challenge_writeups (
+    challenge_id TEXT PRIMARY KEY REFERENCES challenges(id) ON DELETE CASCADE,
+    markdown TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    generated_by TEXT NOT NULL DEFAULT 'llm',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS challenge_qa (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    challenge_id TEXT NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_challenge_qa_challenge
+    ON challenge_qa(challenge_id, id);
+
+CREATE TABLE IF NOT EXISTS challenge_attachments (
+    id TEXT PRIMARY KEY,
+    challenge_id TEXT NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    project_id TEXT,
+    filename TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+"""
+
+# Seed rows for the config center. These mirror dispatch.example.yaml so a fresh
+# install boots with the same defaults the YAML workflow used to provide.
+_DEFAULT_RUNTIME_JSON = (
+    '{"max_workers": 5, "max_running_projects": 3, "max_project_workers": 2, '
+    '"interval": 3, "healthcheck_timeout": 15, "worker_healthcheck": "startup_only", '
+    '"execution": "container", "prompt_group": "default"}'
+)
+_DEFAULT_TASKS_JSON = (
+    '{"bootstrap": {"timeout": 300, "conclude_timeout": 90}, '
+    '"reason": {"timeout": 300, "max_intents": 3}, '
+    '"explore": {"timeout": 600, "conclude_timeout": 120}}'
+)
+_DEFAULT_CONTAINER_JSON = (
+    '{"image": "ghcr.io/oritera/cairn-worker-container:latest", '
+    '"network_mode": "host", "completed_action": "stop", "cap_add": []}'
+)
+
+SCHEMA += f"""
+INSERT OR IGNORE INTO counters (name, value) VALUES ('worker', 0);
+INSERT OR IGNORE INTO counters (name, value) VALUES ('competition', 0);
+INSERT OR IGNORE INTO counters (name, value) VALUES ('challenge', 0);
+INSERT OR IGNORE INTO counters (name, value) VALUES ('attachment', 0);
+INSERT OR IGNORE INTO app_config (
+    id, runtime_json, tasks_json, container_json, local_json, common_env_json, config_version, updated_at
+) VALUES (
+    1, '{_DEFAULT_RUNTIME_JSON}', '{_DEFAULT_TASKS_JSON}', '{_DEFAULT_CONTAINER_JSON}',
+    NULL, '{{}}', 1, '1970-01-01T00:00:00Z'
+);
+"""
+
+
+def configure(path: Path) -> None:
+    global _db_path
+    if _db_path is not None:
+        return
+    _db_path = path
+    _db_path.parent.mkdir(parents=True, exist_ok=True)
+    with get_conn() as conn:
+        conn.executescript(SCHEMA)
+        _ensure_project_columns(conn)
+        _ensure_app_config_columns(conn)
+        _ensure_platform_columns(conn)
+
+
+def current_db_path() -> Path:
+    assert _db_path is not None, "call configure() first"
+    return _db_path
+
+
+def attachments_root() -> Path:
+    """Attachments live next to the database file so tests and production share one rule."""
+    return current_db_path().parent / "attachments"
+
+
+def attachments_dir_for(project_id: str) -> Path:
+    # Per-project directory: the dispatcher bind-mounts this exact folder into the
+    # worker container, so files uploaded later still show up live inside it.
+    return attachments_root() / project_id
+
+
+def _ensure_app_config_columns(conn: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(app_config)")}
+    if "dispatch_last_poll_at" not in columns:
+        conn.execute("ALTER TABLE app_config ADD COLUMN dispatch_last_poll_at TEXT")
+
+
+def _ensure_platform_columns(conn: sqlite3.Connection) -> None:
+    """CTFd/GZCTF 绑定存赛事上，导入的题记远端 id 供 flag 回传。"""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(competitions)")}
+    for name, ddl in (
+        ("platform_type", "TEXT NOT NULL DEFAULT 'none'"),
+        ("platform_url", "TEXT NOT NULL DEFAULT ''"),
+        ("platform_token", "TEXT NOT NULL DEFAULT ''"),
+        ("platform_auto_submit", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE competitions ADD COLUMN {name} {ddl}")
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(challenges)")}
+    if "platform_remote_id" not in columns:
+        # CTFd 是数字 id，GZCTF 是 GUID 字符串——统一按 TEXT 存。
+        conn.execute("ALTER TABLE challenges ADD COLUMN platform_remote_id TEXT")
+
+
+def _ensure_project_columns(conn: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}
+    if "bootstrap_enabled" not in columns:
+        conn.execute("ALTER TABLE projects ADD COLUMN bootstrap_enabled INTEGER NOT NULL DEFAULT 1")
+        if "bootstrap_mode" in columns:
+            conn.execute(
+                "UPDATE projects SET bootstrap_enabled = CASE WHEN bootstrap_mode = 'disabled' THEN 0 ELSE 1 END"
+            )
+
+
+@contextmanager
+def get_conn() -> Generator[sqlite3.Connection, None, None]:
+    assert _db_path is not None
+    conn = sqlite3.connect(str(_db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    # uvicorn 线程池 + WP/后台线程并发写：等锁而不是立刻抛 database is locked。
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()

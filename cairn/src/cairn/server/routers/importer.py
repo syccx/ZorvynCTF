@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import html
+import logging
+import re
+from pathlib import Path
+
+import requests
+from fastapi import APIRouter, HTTPException
+
+from cairn.server import db
+from cairn.server.db import get_conn
+from cairn.server.models import ChallengeCategory, ImportFromPlatformRequest
+from cairn.server.routers.attachments import (
+    MAX_ATTACHMENT_BYTES,
+    _mount_hint_text,
+    sanitize_filename,
+)
+from cairn.server.routers.ctf import create_challenge
+from cairn.server.models import CreateChallengeRequest
+from cairn.server.services import next_attachment_id, next_hint_id, record_event, utcnow
+
+router = APIRouter(tags=["importer"])
+
+LOG = logging.getLogger("cairn.server.importer")
+
+_TIMEOUT = (10, 60)
+_MAX_DESCRIPTION_CHARS = 4000
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def _strip_html(raw: str) -> str:
+    """CTFd/GZCTF descriptions are rich HTML; keep readable text for the agent prompt."""
+    text = _TAG_RE.sub(" ", raw or "")
+    text = html.unescape(text)
+    return _WS_RE.sub(" ", text).strip()[:_MAX_DESCRIPTION_CHARS]
+
+
+def _normalize_category(raw: str) -> ChallengeCategory:
+    lowered = (raw or "").lower()
+    for needle, category in (
+        ("web", "web"),
+        ("pwn", "pwn"),
+        ("crypto", "crypto"),
+        ("reverse", "reverse"),
+        ("forensic", "misc"),
+        ("misc", "misc"),
+        ("ppc", "misc"),
+        ("blockchain", "other"),
+        ("osint", "other"),
+        ("mobile", "reverse"),
+    ):
+        if needle in lowered:
+            return category
+    return "other"
+
+
+def _plain_error(response: requests.Response, action: str) -> str:
+    return f"{action} -> HTTP {response.status_code}: {response.text[:200]}"
+
+
+def _headers(platform: str, token: str) -> dict[str, str]:
+    if platform == "gzctf":
+        headers = {"Authorization": f"Bearer {token}"}
+    else:
+        headers = {"Authorization": f"Token {token}"}
+    headers["Accept"] = "application/json"
+    return headers
+
+
+def _draft_from_ctfd(base_url: str, headers: dict[str, str], entry: dict) -> dict:
+    challenge_id = entry.get("id")
+    detail_resp = requests.get(
+        f"{base_url}/api/v1/challenges/{challenge_id}", headers=headers, timeout=_TIMEOUT
+    )
+    detail_resp.raise_for_status()
+    detail = detail_resp.json().get("data", {})
+    return {
+        "title": str(entry.get("name") or detail.get("name") or f"challenge-{challenge_id}"),
+        "category": _normalize_category(str(entry.get("category") or detail.get("category") or "")),
+        "points": int(entry.get("value") or detail.get("value") or 0),
+        "description": _strip_html(str(detail.get("description") or "")),
+        "files": [f"{base_url}{path}" if path.startswith("/") else path for path in detail.get("files") or []],
+    }
+
+
+def _draft_from_gzctf(base_url: str, headers: dict[str, str], entry: dict) -> dict:
+    challenge_id = entry.get("id")
+    detail_resp = requests.get(
+        f"{base_url}/api/v1/challenges/{challenge_id}", headers=headers, timeout=_TIMEOUT
+    )
+    detail_resp.raise_for_status()
+    detail = detail_resp.json()
+    files = []
+    for item in detail.get("files") or []:
+        url = item.get("url") or ""
+        if not url:
+            continue
+        files.append(f"{base_url}{url}" if url.startswith("/") else url)
+    return {
+        "title": str(entry.get("title") or detail.get("title") or f"challenge-{challenge_id}"),
+        "category": _normalize_category(str(entry.get("category") or "")),
+        "points": int(entry.get("value") or detail.get("score") or 0),
+        "description": _strip_html(str(detail.get("content") or "")),
+        "files": files,
+    }
+
+
+def _list_entries(base_url: str, headers: dict[str, str], platform: str) -> list[dict]:
+    if platform == "gzctf":
+        resp = requests.get(f"{base_url}/api/v1/challenges", headers=headers, timeout=_TIMEOUT)
+        if not resp.ok:
+            raise RuntimeError(_plain_error(resp, "拉取题目列表失败"))
+        return list(resp.json())
+    # CTFd：先试 admin 视角（能看到隐藏题），被拒就退回普通视角。
+    resp = requests.get(
+        f"{base_url}/api/v1/challenges", params={"view": "admin"}, headers=headers, timeout=_TIMEOUT
+    )
+    if resp.status_code in (401, 403):
+        resp = requests.get(f"{base_url}/api/v1/challenges", headers=headers, timeout=_TIMEOUT)
+    if not resp.ok:
+        raise RuntimeError(_plain_error(resp, "拉取题目列表失败"))
+    payload = resp.json()
+    return list(payload.get("data") or payload.get("results") or [])
+
+
+def _download_into_project(url: str, headers: dict[str, str], project_id: str) -> tuple[str, int]:
+    """Stream one platform attachment into the project's attachment dir. Returns (filename, size)."""
+    directory = db.attachments_dir_for(project_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    raw_name = sanitize_filename(url.split("?")[0].rstrip("/").split("/")[-1] or "attachment.bin")
+    target = directory / raw_name
+    size = 0
+    with requests.get(url, headers=headers, stream=True, timeout=(10, 120)) as resp:
+        resp.raise_for_status()
+        with target.open("wb") as sink:
+            for chunk in resp.iter_content(chunk_size=1024 * 256):
+                size += len(chunk)
+                if size > MAX_ATTACHMENT_BYTES:
+                    raise RuntimeError(f"附件超过 {MAX_ATTACHMENT_BYTES} 字节，已跳过")
+                sink.write(chunk)
+    return raw_name, size
+
+
+@router.post("/competitions/{competition_id}/import")
+def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
+    with get_conn() as conn:
+        competition = conn.execute(
+            "SELECT * FROM competitions WHERE id = ?", (competition_id,)
+        ).fetchone()
+        if competition is None:
+            raise HTTPException(404, "Competition not found")
+
+    # base_url/token 留空（或 token 原样传回掩码）时回退到赛事已保存的平台绑定。
+    base_url = body.base_url.strip().rstrip("/") or competition["platform_url"] or ""
+    if base_url and not base_url.startswith(("http://", "https://")):
+        raise HTTPException(422, "base_url 必须以 http:// 或 https:// 开头")
+    if not base_url:
+        raise HTTPException(422, "缺少平台地址：请先在赛事设置里绑定平台或填写地址")
+    from cairn.server.models import PLATFORM_TOKEN_MASK
+
+    token = body.token.strip()
+    if not token or token == PLATFORM_TOKEN_MASK:
+        token = competition["platform_token"] or ""
+    headers = _headers(body.platform, token)
+    try:
+        entries = _list_entries(body.base_url, headers, body.platform)
+    except requests.RequestException as exc:
+        raise HTTPException(502, f"平台不可达：{exc}") from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+    imported: list[dict] = []
+    errors: list[dict] = []
+    attachment_count = 0
+    for entry in entries[: body.limit]:
+        try:
+            if body.platform == "gzctf":
+                draft = _draft_from_gzctf(body.base_url, headers, entry)
+            else:
+                draft = _draft_from_ctfd(body.base_url, headers, entry)
+        except Exception as exc:  # 单题失败不阻断整批导入
+            errors.append({"title": str(entry.get("name") or entry.get("title") or "?"), "detail": str(exc)[:200]})
+            continue
+        try:
+            summary = create_challenge(
+                CreateChallengeRequest(
+                    competition_id=competition_id,
+                    title=draft["title"][:120],
+                    category=draft["category"],
+                    points=draft["points"],
+                    description=draft["description"],
+                )
+            )
+        except Exception as exc:
+            errors.append({"title": draft["title"], "detail": f"建题失败：{exc}"})
+            continue
+
+        # 记住平台远端 id（CTFd 数字 / GZCTF GUID），flag 验证正确后回传要用。
+        remote_id = str(entry.get("id") or "")
+        if remote_id:
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE challenges SET platform_remote_id = ? WHERE id = ?",
+                    (remote_id, summary.id),
+                )
+
+        project_id = summary.project_id
+        stored: list[str] = []
+        for file_url in draft["files"][:10]:
+            try:
+                filename, size = _download_into_project(file_url, headers, project_id)
+            except Exception as exc:
+                errors.append({"title": draft["title"], "detail": f"附件下载失败 {file_url[:120]}：{exc}"})
+                continue
+            attachment_count += 1
+            stored.append(filename)
+            with get_conn() as conn:
+                now = utcnow()
+                conn.execute(
+                    """
+                    INSERT INTO challenge_attachments (id, challenge_id, project_id, filename, size, sha256, created_at)
+                    VALUES (?, ?, ?, ?, ?, '', ?)
+                    """,
+                    (
+                        next_attachment_id(conn),
+                        summary.id,
+                        project_id,
+                        filename,
+                        size,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
+                    (next_hint_id(conn, project_id), project_id, _mount_hint_text(filename, project_id), now),
+                )
+        imported.append({"title": draft["title"], "attachments": stored})
+        if project_id:
+            with get_conn() as conn:
+                record_event(
+                    conn,
+                    "challenge.imported",
+                    project_id=project_id,
+                    challenge_id=summary.id,
+                    payload={"platform": body.platform, "title": draft["title"]},
+                )
+
+    return {
+        "platform": body.platform,
+        "fetched": len(entries),
+        "imported": imported,
+        "imported_count": len(imported),
+        "attachment_count": attachment_count,
+        "errors": errors,
+    }

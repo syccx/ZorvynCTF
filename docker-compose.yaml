@@ -1,0 +1,56 @@
+services:
+  cairn-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cairn-app
+    container_name: cairn-server
+    # 仅绑定本机回环：API 可读改模型配置（含密钥回写），不要暴露到局域网。
+    # 需要局域网访问时改为 "8000:8000" 并自行承担风险。
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./datas/cairn/:/root/.local/share/cairn/
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/projects', timeout=5)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 3s
+    restart: unless-stopped
+    command: ["uv", "run", "cairn", "serve", "--host", "0.0.0.0", "--no-access-log"]
+
+  cairn-web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    image: cairn-web
+    container_name: cairn-web
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      CAIRN_SERVER_URL: http://cairn-server:8000
+    depends_on:
+      cairn-server:
+        condition: service_healthy
+    restart: unless-stopped
+
+  cairn-dispatcher:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cairn-app
+    container_name: cairn-dispatcher
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 可选：启动兜底配置（worker 在 UI 算力页配置后可删除此挂载）
+      # - ./dispatch.yaml:/cairn/dispatch.yaml
+    depends_on:
+      cairn-server:
+        condition: service_healthy
+    restart: unless-stopped
+    command: ["uv", "run", "cairn", "dispatch", "--server", "http://cairn-server:8000"]

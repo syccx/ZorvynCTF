@@ -1,0 +1,11 @@
+node_modules
+.next
+out
+npm-debug.log*
+pnpm-debug.log*
+.tsbuildinfo
+tsconfig.tsbuildinfo
+Dockerfile
+.dockerignore
+README.md
+.env*

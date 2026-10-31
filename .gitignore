@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+
+# 运行时产物
+.runtime-logs/
+*.log
+
+# 本地数据（数据库在 ~/.local/share/cairn，仓库不存数据）
+*.db
+*.db-wal
+*.db-shm
+
+# 编辑器/系统
+.vscode/
+.idea/
+.playwright-cli/
+.DS_Store
+Thumbs.db
+datas/
+dispatch.yaml
