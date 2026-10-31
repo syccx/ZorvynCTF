@@ -91,7 +91,7 @@ const AttackGraph = dynamic(
   },
 );
 
-const TAB_VALUES = ["graph", "timeline", "activity", "hints", "writeup", "detail"] as const;
+const TAB_VALUES = ["graph", "timeline", "activity", "hints", "qa", "writeup", "detail"] as const;
 
 export default function ChallengeDetailPage() {
   const params = useParams<{ id: string }>();
