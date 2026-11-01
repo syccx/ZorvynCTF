@@ -59,7 +59,7 @@ def test_codex_worker_env_is_supported(monkeypatch) -> None:
     }
     captured: dict = {}
 
-    def fake_post(url, headers, payload):
+    def fake_post(url, headers, payload, timeout=None):
         captured["url"] = url
         return {"output_text": "## generated\n\nFHL works"}
 
@@ -78,7 +78,7 @@ def test_codex_wire_api_chat_skips_responses(monkeypatch) -> None:
     }
     captured: dict = {}
 
-    def fake_post(url, headers, payload):
+    def fake_post(url, headers, payload, timeout=None):
         captured["url"] = url
         return {"choices": [{"message": {"content": "## generated\n\nvia chat"}}]}
 
@@ -97,7 +97,7 @@ def test_anthropic_local_base_url_used_for_host_side_calls(monkeypatch) -> None:
     }
     captured: dict = {}
 
-    def fake_post(url, headers, payload):
+    def fake_post(url, headers, payload, timeout=None):
         captured["url"] = url
         return {"content": [{"type": "text", "text": "## generated\n\nlocal"}]}
 
@@ -383,3 +383,31 @@ def test_competition_writeup_bundle_lists_missing_and_404s_when_empty(
     assert "未收录的已解决题目" in text
     assert "Solved No WP" in text
     assert "已解决 1 题" in text
+
+
+def test_call_worker_llm_passes_timeout_to_post(monkeypatch) -> None:
+    """Regression: _post_llm_json must receive the caller's timeout (the QA
+    120s budget) — a NameError here killed every non-stream WP generation."""
+    captured = {}
+
+    def fake_post(self, *args, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+
+        class _Resp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"content": [{"type": "text", "text": "ok"}]}
+
+        return _Resp()
+
+    monkeypatch.setattr(writeup_service.requests.Session, "post", fake_post)
+    env = {
+        "ANTHROPIC_MODEL": "m",
+        "ANTHROPIC_BASE_URL": "http://x",
+        "ANTHROPIC_AUTH_TOKEN": "t",
+    }
+    out = writeup_service.call_worker_llm(env, "p", timeout=(1, 99))
+    assert out == "ok"
+    assert captured["timeout"] == (1, 99)

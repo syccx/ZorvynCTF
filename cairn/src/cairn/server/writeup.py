@@ -183,7 +183,9 @@ def build_prompt(context: dict[str, Any]) -> str:
     )
 
 
-def _post_llm_json(url: str, headers: dict[str, str], payload: dict) -> dict:
+def _post_llm_json(
+    url: str, headers: dict[str, str], payload: dict, timeout=LLM_TIMEOUT
+) -> dict:
     """POST once bypassing env proxies, once honoring them (some setups need a
     proxy). A second round rides out brief network blips (flaky DNS etc.) — but
     only when the first round failed fast on pure connection errors; read
@@ -197,7 +199,7 @@ def _post_llm_json(url: str, headers: dict[str, str], payload: dict) -> dict:
             session.trust_env = trust_env
             try:
                 response = session.post(
-                    url, headers=headers, json=payload, timeout=llm_timeout
+                    url, headers=headers, json=payload, timeout=timeout
                 )
                 response.raise_for_status()
                 return response.json()
@@ -245,6 +247,7 @@ def call_worker_llm(env: dict[str, str], prompt: str, *, timeout: tuple[float, f
                 "system": SYSTEM_PROMPT,
                 "messages": [{"role": "user", "content": prompt}],
             },
+            timeout=llm_timeout,
         )
         text = "".join(
             block.get("text", "")
@@ -272,6 +275,7 @@ def call_worker_llm(env: dict[str, str], prompt: str, *, timeout: tuple[float, f
                     {"role": "user", "content": prompt},
                 ],
             },
+            timeout=llm_timeout,
         )
         text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
     elif env.get("CODEX_BASE_URL") and env.get("CODEX_MODEL"):
@@ -292,7 +296,8 @@ def call_worker_llm(env: dict[str, str], prompt: str, *, timeout: tuple[float, f
             # Gateway only speaks Chat Completions (FHL, Ollama /v1) — skip the
             # /responses attempt that would just burn a round-trip on a 404/502.
             data = _post_llm_json(
-                env["CODEX_BASE_URL"].rstrip("/") + "/chat/completions", headers, chat_payload
+                env["CODEX_BASE_URL"].rstrip("/") + "/chat/completions", headers, chat_payload,
+                timeout=llm_timeout,
             )
             text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
         else:
@@ -309,6 +314,7 @@ def call_worker_llm(env: dict[str, str], prompt: str, *, timeout: tuple[float, f
                     env["CODEX_BASE_URL"].rstrip("/") + "/responses",
                     headers,
                     response_payload,
+                    timeout=llm_timeout,
                 )
                 text = (data.get("output_text") or "").strip()
                 if not text:
@@ -325,6 +331,7 @@ def call_worker_llm(env: dict[str, str], prompt: str, *, timeout: tuple[float, f
                     env["CODEX_BASE_URL"].rstrip("/") + "/chat/completions",
                     headers,
                     chat_payload,
+                    timeout=llm_timeout,
                 )
                 text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
     else:
