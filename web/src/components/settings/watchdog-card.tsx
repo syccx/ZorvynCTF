@@ -43,7 +43,7 @@ const NOTIFY_URL_PLACEHOLDER: Record<NotifyTargetType, string> = {
 };
 
 export function WatchdogCard() {
-  const { data, mutate, isLoading } = useSWR("watchdog", fetchWatchdogConfig);
+  const { data, mutate, isLoading, error } = useSWR("watchdog", fetchWatchdogConfig);
   const [stagnation, setStagnation] = React.useState<StagnationConfig | null>(null);
   const [targets, setTargets] = React.useState<NotifyTarget[]>([]);
   const [saving, setSaving] = React.useState(false);
@@ -62,6 +62,15 @@ export function WatchdogCard() {
     setStagnation({ ...data.stagnation });
     setTargets(data.notifications.targets.map((entry) => ({ ...entry })));
   }, [data]);
+
+  if (error) {
+    return (
+      <Card className="glass-card rounded-xl p-6">
+        <p className="font-mono text-sm text-destructive">{t("st.wd.loadFailed")}</p>
+        <p className="mt-1 text-xs text-muted-foreground">{String(error.message ?? error)}</p>
+      </Card>
+    );
+  }
 
   if (isLoading || !stagnation) {
     return (

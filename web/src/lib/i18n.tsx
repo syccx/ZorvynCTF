@@ -520,6 +520,7 @@ const DICT = {
   "st.wd.toast.saveFailed": ["保存失败", "Save failed"],
   "st.wd.toast.testOk": ["测试消息已发送，查收", "Test sent — check your device"],
   "st.wd.toast.testFailed": ["测试发送失败", "Test failed"],
+  "st.wd.loadFailed": ["看门狗配置加载失败", "Failed to load watchdog config"],
   "kb.title": ["技法卡 · 复盘知识库", "Technique cards · knowledge base"],
   "kb.desc": [
     "解过的题自动沉淀成可复用打法，下次同类题自动注入给 agent。",
@@ -529,6 +530,7 @@ const DICT = {
   "kb.edit": ["编辑技法卡", "Edit card"],
   "kb.all": ["全部", "All"],
   "kb.empty": ["还没有技法卡——解出题目并生成 WP 后会自动沉淀，也可以手动添加。", "No cards yet — they distill automatically when a writeup is generated, or add one manually."],
+  "kb.loadFailed": ["技法卡加载失败", "Failed to load technique cards"],
   "kb.field.category": ["分类", "Category"],
   "kb.field.title": ["打法名", "Title"],
   "kb.field.title.placeholder": ["如：小 e 直接开方", "e.g. small-e cube root"],

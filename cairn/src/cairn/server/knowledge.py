@@ -106,6 +106,9 @@ def _distill_inner(challenge_id: str) -> int:
             return stored
     if last_error is not None:
         LOG.warning("technique distill: all workers failed for %s", challenge_id)
+    else:
+        # 全部候选成功返回但没解析出任何卡：不打日志的话，「为什么没沉淀」无从排查。
+        LOG.warning("technique distill: no cards parsed from any worker for %s", challenge_id)
     return 0
 
 

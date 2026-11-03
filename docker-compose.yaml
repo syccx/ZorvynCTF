@@ -52,5 +52,17 @@ services:
     depends_on:
       cairn-server:
         condition: service_healthy
+    # dispatcher 无 HTTP 端口，健康 = server 从容器内可达（server 挂了 dispatcher
+    # 每 tick 都会失败重试，这个检查把「半死」状态显式暴露给 docker ps）。
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://cairn-server:8000/projects', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
     restart: unless-stopped
     command: ["uv", "run", "cairn", "dispatch", "--server", "http://cairn-server:8000"]

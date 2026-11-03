@@ -242,6 +242,15 @@ def configure(path: Path) -> None:
     _db_path = path
     _db_path.parent.mkdir(parents=True, exist_ok=True)
     with get_conn() as conn:
+        # auto_vacuum=INCREMENTAL 必须在库非空之前设置——已有数据的库改它要 VACUUM
+        # 全量重建。app.py 的 _prune_events 依赖它让 incremental_vacuum 真正把空闲
+        # 页归还 OS；不设的话那条 pragma 是 no-op，DB 文件只涨不缩（旧库若已为
+        # NONE，保持现状也无害：空闲页仍会被内部复用，只是不还给 OS）。
+        if conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0:
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            # 空库：设置立即生效；非空旧库：PRAGMA 被忽略（SQLite 语义），
+            # 由下面 VACUUM 兜底启用一次——只发生在这一个启动时刻。
+            conn.execute("VACUUM")
         conn.executescript(SCHEMA)
         _ensure_project_columns(conn)
         _ensure_worker_columns(conn)

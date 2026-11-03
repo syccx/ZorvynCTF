@@ -50,7 +50,7 @@ const EMPTY_DRAFT: DraftCard = { id: null, category: "web", title: "", points: "
 
 export function KnowledgeCard() {
   const [filter, setFilter] = React.useState<string>("all");
-  const { data: cards, isLoading, mutate } = useSWR(
+  const { data: cards, isLoading, error, mutate } = useSWR(
     ["techniques", filter],
     () => fetchTechniqueCards(filter === "all" ? undefined : filter),
   );
@@ -154,6 +154,10 @@ export function KnowledgeCard() {
 
       {isLoading ? (
         <Skeleton className="h-24 rounded-lg" />
+      ) : error ? (
+        <p className="py-6 text-center font-mono text-xs text-destructive">
+          {t("kb.loadFailed")} {String(error.message ?? error)}
+        </p>
       ) : !cards || cards.length === 0 ? (
         <p className="py-6 text-center text-xs text-muted-foreground/70">{t("kb.empty")}</p>
       ) : (
