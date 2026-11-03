@@ -315,6 +315,7 @@ def _challenge_from_row(row) -> ChallengeSummary:
             bootstrap_enabled=bool(row["project_bootstrap_enabled"]),
             created_at=row["project_created_at"],
             reason=project_reason_from_row(row),
+            category=row["category"],
             fact_count=row["fact_count"] or 0,
             intent_count=row["intent_count"] or 0,
             working_intent_count=row["working_intent_count"] or 0,
@@ -372,9 +373,10 @@ def create_challenge(body: CreateChallengeRequest):
 
         # The challenge and its agent project are one transaction: the dispatcher
         # can never observe a challenge without its graph, or vice versa.
+        # category 冗余写入 project：M6 分类路由让 dispatcher 按分类选 worker 和注入技法。
         conn.execute(
-            "INSERT INTO projects (id, title, status, bootstrap_enabled, created_at) VALUES (?, ?, 'active', 1, ?)",
-            (project_id, body.title, now),
+            "INSERT INTO projects (id, title, status, bootstrap_enabled, category, created_at) VALUES (?, ?, 'active', 1, ?, ?)",
+            (project_id, body.title, body.category, now),
         )
         conn.execute(
             "INSERT INTO facts (id, project_id, description) VALUES ('origin', ?, ?)",
@@ -457,6 +459,13 @@ def update_challenge(challenge_id: str, body: UpdateChallengeRequest):
             f"UPDATE challenges SET {sets}, updated_at = ? WHERE id = ?",
             (*fields.values(), now, challenge_id),
         )
+
+        # 分类也冗余在 project 上（dispatcher 按它选 worker/注入技法），改动要同步。
+        if "category" in fields and row["project_id"] is not None and fields["category"] != row["category"]:
+            conn.execute(
+                "UPDATE projects SET category = ? WHERE id = ?",
+                (fields["category"], row["project_id"]),
+            )
 
         # Facts are immutable in Cairn, so text edits reach the agents as hints.
         changed_sections = []
@@ -634,7 +643,7 @@ def create_challenge_flag(challenge_id: str, body: CreateChallengeFlagRequest):
             "challenge.flag_recorded",
             project_id=row["project_id"],
             challenge_id=challenge_id,
-            payload={"flag_id": cursor.lastrowid, "result": body.result},
+            payload={"flag_id": cursor.lastrowid, "result": body.result, "flag": body.flag, "title": row["title"]},
         )
         flag_row = conn.execute(
             "SELECT * FROM challenge_flags WHERE id = ?", (cursor.lastrowid,)
@@ -693,7 +702,7 @@ def _maybe_auto_submit(challenge_id: str, flag: str) -> None:
     try:
         with get_conn() as conn:
             ch = conn.execute(
-                "SELECT competition_id, project_id, platform_remote_id FROM challenges WHERE id = ?",
+                "SELECT competition_id, project_id, platform_remote_id, title FROM challenges WHERE id = ?",
                 (challenge_id,),
             ).fetchone()
             if ch is None or ch["platform_remote_id"] is None:
@@ -703,6 +712,7 @@ def _maybe_auto_submit(challenge_id: str, flag: str) -> None:
             )
             remote_id = ch["platform_remote_id"]
             project_id = ch["project_id"]
+            title = ch["title"]
         if platform not in ("ctfd", "gzctf") or not auto:
             return
         result = submit_flag(platform, base_url, token, remote_id, flag)
@@ -717,6 +727,7 @@ def _maybe_auto_submit(challenge_id: str, flag: str) -> None:
                     "ok": result["ok"],
                     "status": result.get("status", ""),
                     "flag": flag,
+                    "title": title,
                     "auto": True,
                 },
             )
@@ -724,7 +735,7 @@ def _maybe_auto_submit(challenge_id: str, flag: str) -> None:
         LOG.warning("auto submit to platform failed for %s: %s", challenge_id, exc)
         with get_conn() as conn:
             ch = conn.execute(
-                "SELECT project_id FROM challenges WHERE id = ?", (challenge_id,)
+                "SELECT project_id, title FROM challenges WHERE id = ?", (challenge_id,)
             ).fetchone()
             if ch is not None:
                 record_event(
@@ -732,7 +743,7 @@ def _maybe_auto_submit(challenge_id: str, flag: str) -> None:
                     "platform.submitted",
                     project_id=ch["project_id"],
                     challenge_id=challenge_id,
-                    payload={"ok": False, "error": str(exc)[:200], "auto": True},
+                    payload={"ok": False, "error": str(exc)[:200], "title": ch["title"], "auto": True},
                 )
 
 
@@ -780,7 +791,8 @@ def submit_flag_to_platform(challenge_id: str, body: PlatformSubmitRequest | Non
                 "ok": result["ok"],
                 "status": result.get("status", ""),
                 "flag": flag,
-                "error": result.get("detail", ""),
+                "detail": result.get("detail", ""),
+                "title": row["title"],
                 "auto": False,
             },
         )

@@ -26,6 +26,8 @@ import {
   pruneEvents,
   type AppConfigUpdate,
 } from "@/lib/cairn";
+import { WatchdogCard } from "@/components/settings/watchdog-card";
+import { KnowledgeCard } from "@/components/settings/knowledge-card";
 
 function HotBadge() {
   const { t } = useLang();
@@ -72,6 +74,7 @@ function NumberField({ id, label, value, onChange, min = 1, suffix }: NumberFiel
     </div>
   );
 }
+
 
 export default function SettingsPage() {
   const { data: config, mutate, error, isLoading } = useSWR("config", fetchConfig);
@@ -609,6 +612,9 @@ export default function SettingsPage() {
             <p className="text-xs text-muted-foreground">{t("st.language.desc")}</p>
           </div>
         </Card>
+
+        <WatchdogCard />
+        <KnowledgeCard />
         </div>
 
         <div className="flex items-center gap-3">

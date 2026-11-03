@@ -22,7 +22,8 @@ import {
   type WorkerTestResult,
 } from "@/lib/cairn";
 import { PRESET_LABEL_KEYS, inferPreset } from "@/lib/providers";
-import { useLang } from "@/lib/i18n";
+import { CATEGORY_META } from "@/lib/categories";
+import { useLang, type DictKey } from "@/lib/i18n";
 
 const TASK_TYPE_LABELS: Record<string, string> = {
   bootstrap: "bootstrap",
@@ -145,6 +146,17 @@ export function WorkerCard({ worker, onChanged, onEdit }: WorkerCardProps) {
             className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-[11px] text-primary/90"
           >
             {TASK_TYPE_LABELS[taskType] ?? taskType}
+          </span>
+        ))}
+        {(worker.categories ?? []).map((category) => (
+          <span
+            key={category}
+            className={cn(
+              "rounded-full border px-2 py-0.5 font-mono text-[11px]",
+              CATEGORY_META[category]?.badge ?? "border-border text-muted-foreground"
+            )}
+          >
+            {t((`cat.${category}`) as DictKey)}
           </span>
         ))}
       </div>

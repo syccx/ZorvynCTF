@@ -86,6 +86,7 @@ def _worker_out(row: sqlite3.Row) -> WorkerConfigOut:
         name=row["name"],
         type=row["type"],
         task_types=json.loads(row["task_types"]),
+        categories=json.loads(row["categories"]) if "categories" in row.keys() and row["categories"] else [],
         max_running=row["max_running"],
         priority=row["priority"],
         enabled=bool(row["enabled"]),
@@ -100,6 +101,7 @@ def _worker_spec(row: sqlite3.Row, env: dict[str, str] | None = None) -> WorkerC
         name=row["name"],
         type=row["type"],
         task_types=json.loads(row["task_types"]),
+        categories=json.loads(row["categories"]) if "categories" in row.keys() and row["categories"] else [],
         max_running=row["max_running"],
         priority=row["priority"],
         env=env if env is not None else json.loads(row["env"]),
@@ -134,6 +136,7 @@ def _build_dispatch_payload(conn: sqlite3.Connection, server: str = _VALIDATION_
                 "name": row["name"],
                 "type": row["type"],
                 "task_types": json.loads(row["task_types"]),
+                "categories": json.loads(row["categories"]) if "categories" in row.keys() and row["categories"] else [],
                 "max_running": row["max_running"],
                 "priority": row["priority"],
                 "env": json.loads(row["env"]),
@@ -165,6 +168,7 @@ class WorkerUpsertRequest(BaseModel):
     name: str
     type: WorkerType
     task_types: list[TaskType]
+    categories: list[str] = Field(default_factory=list)
     max_running: int = Field(gt=0)
     priority: int = Field(ge=0, default=0)
     env: dict[str, str] = Field(default_factory=dict)
@@ -251,14 +255,15 @@ def create_worker(body: WorkerUpsertRequest):
         now = utcnow()
         conn.execute(
             """
-            INSERT INTO worker_configs (id, name, type, task_types, max_running, priority, env, enabled, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO worker_configs (id, name, type, task_types, categories, max_running, priority, env, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 worker_id,
                 name,
                 body.type,
                 json.dumps(body.task_types, ensure_ascii=False),
+                json.dumps(body.categories, ensure_ascii=False),
                 body.max_running,
                 body.priority,
                 json.dumps(body.env, ensure_ascii=False),
@@ -292,7 +297,7 @@ def update_worker(worker_id: str, body: WorkerUpsertRequest):
         conn.execute(
             """
             UPDATE worker_configs
-            SET name = ?, type = ?, task_types = ?, max_running = ?, priority = ?,
+            SET name = ?, type = ?, task_types = ?, categories = ?, max_running = ?, priority = ?,
                 env = ?, enabled = ?, updated_at = ?
             WHERE id = ?
             """,
@@ -300,6 +305,7 @@ def update_worker(worker_id: str, body: WorkerUpsertRequest):
                 name,
                 body.type,
                 json.dumps(body.task_types, ensure_ascii=False),
+                json.dumps(body.categories, ensure_ascii=False),
                 body.max_running,
                 body.priority,
                 json.dumps(merged_env, ensure_ascii=False),

@@ -72,6 +72,24 @@ class CairnClient:
         response.raise_for_status()
         return response.text
 
+    def export_techniques(self, project_id: str) -> str:
+        """M8：该项目的分类技法卡块（无分类/无卡时为空串）。失败宽松——知识库
+        是锦上添花，拿不到就拿静态技法要点，绝不能让任务因此失败。"""
+        try:
+            response = self._session().get(
+                self._url(f"/projects/{project_id}/export"),
+                params={"format": "techniques"},
+                timeout=self._timeout,
+            )
+            if response.status_code == 200:
+                return response.text
+            LOG.warning(
+                "techniques export failed project=%s status=%s", project_id, response.status_code
+            )
+        except requests.RequestException as exc:
+            LOG.warning("techniques export unreachable project=%s: %s", project_id, exc)
+        return ""
+
     def get_events(
         self,
         *,

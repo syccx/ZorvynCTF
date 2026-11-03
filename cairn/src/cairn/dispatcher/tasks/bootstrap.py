@@ -9,7 +9,7 @@ from cairn.dispatcher.contracts import (
     validate_bootstrap_conclude_payload,
     validate_bootstrap_execute_payload,
 )
-from cairn.dispatcher.prompting import format_hints, load_prompt, render_prompt
+from cairn.dispatcher.prompting import format_hints, load_prompt, render_prompt, techniques_section
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
@@ -92,7 +92,7 @@ def run_bootstrap_task(
 
         prompt = render_prompt(
             load_prompt(config.runtime.prompt_group, "bootstrap.md"),
-            _bootstrap_prompt_replacements(project),
+            _bootstrap_prompt_replacements(project, client),
         )
 
         session = driver.prepare_session()
@@ -292,7 +292,7 @@ def _try_conclude_fallback(
 
     prompt = render_prompt(
         load_prompt(config.runtime.prompt_group, "bootstrap_conclude.md"),
-        _bootstrap_prompt_replacements(project),
+        _bootstrap_prompt_replacements(project, client),
     )
     conclude_argv = driver.build_conclude(worker, prompt, session)
     LOG.info("starting bootstrap conclude fallback project=%s intent=%s worker=%s", project.project.id, intent.id, worker.name)
@@ -388,7 +388,7 @@ def _try_conclude_fallback(
     )
 
 
-def _bootstrap_prompt_replacements(project: ProjectDetail) -> dict[str, str]:
+def _bootstrap_prompt_replacements(project: ProjectDetail, client: CairnClient | None = None) -> dict[str, str]:
     facts = {fact.id: fact.description for fact in project.facts}
     hints = [
         {
@@ -399,10 +399,14 @@ def _bootstrap_prompt_replacements(project: ProjectDetail) -> dict[str, str]:
         }
         for hint in project.hints
     ]
+    cards_block = ""
+    if client is not None:
+        cards_block = client.export_techniques(project.project.id)
     return {
         "origin": facts.get("origin", ""),
         "goal": facts.get("goal", ""),
         "hints": format_hints(hints),
+        "techniques_section": techniques_section(project.project.category, cards_block),
     }
 
 

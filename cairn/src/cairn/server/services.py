@@ -71,6 +71,10 @@ def next_challenge_id(conn: sqlite3.Connection) -> str:
     return _next_global_id(conn, "challenge", "ch")
 
 
+def next_technique_id(conn: sqlite3.Connection) -> str:
+    return _next_global_id(conn, "technique", "tc")
+
+
 def next_attachment_id(conn: sqlite3.Connection) -> str:
     return _next_global_id(conn, "attachment", "att")
 
@@ -253,6 +257,7 @@ def project_meta_from_row(row: sqlite3.Row) -> ProjectMeta:
         bootstrap_enabled=bool(row["bootstrap_enabled"]),
         created_at=row["created_at"],
         reason=project_reason_from_row(row),
+        category=row["category"] if "category" in row.keys() else None,
     )
 
 

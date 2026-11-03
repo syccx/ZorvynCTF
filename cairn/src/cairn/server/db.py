@@ -12,7 +12,8 @@ _db_path: Path | None = None
 SCHEMA = """\
 CREATE TABLE IF NOT EXISTS settings (
     intent_timeout INTEGER NOT NULL DEFAULT 15,
-    reason_timeout INTEGER NOT NULL DEFAULT 15
+    reason_timeout INTEGER NOT NULL DEFAULT 15,
+    config_json TEXT
 );
 
 INSERT OR IGNORE INTO settings (rowid, intent_timeout, reason_timeout) VALUES (1, 15, 15);
@@ -26,7 +27,8 @@ CREATE TABLE IF NOT EXISTS projects (
     reason_worker TEXT,
     reason_trigger TEXT,
     reason_started_at TEXT,
-    reason_last_heartbeat_at TEXT
+    reason_last_heartbeat_at TEXT,
+    category TEXT
 );
 
 CREATE TABLE IF NOT EXISTS facts (
@@ -85,6 +87,7 @@ CREATE TABLE IF NOT EXISTS worker_configs (
     name TEXT NOT NULL UNIQUE,
     type TEXT NOT NULL,
     task_types TEXT NOT NULL,
+    categories TEXT NOT NULL DEFAULT '[]',
     max_running INTEGER NOT NULL DEFAULT 1,
     priority INTEGER NOT NULL DEFAULT 0,
     env TEXT NOT NULL DEFAULT '{}',
@@ -180,6 +183,21 @@ CREATE TABLE IF NOT EXISTS challenge_attachments (
     sha256 TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS technique_cards (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    points TEXT NOT NULL,
+    source_challenge_id TEXT REFERENCES challenges(id) ON DELETE SET NULL,
+    source_title TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT 'llm',
+    times_used INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_technique_cards_category
+    ON technique_cards(category, created_at DESC);
 """
 
 # Seed rows for the config center. These mirror dispatch.example.yaml so a fresh
@@ -204,6 +222,7 @@ INSERT OR IGNORE INTO counters (name, value) VALUES ('worker', 0);
 INSERT OR IGNORE INTO counters (name, value) VALUES ('competition', 0);
 INSERT OR IGNORE INTO counters (name, value) VALUES ('challenge', 0);
 INSERT OR IGNORE INTO counters (name, value) VALUES ('attachment', 0);
+INSERT OR IGNORE INTO counters (name, value) VALUES ('technique', 0);
 INSERT OR IGNORE INTO app_config (
     id, runtime_json, tasks_json, container_json, local_json, common_env_json, config_version, updated_at
 ) VALUES (
@@ -222,6 +241,8 @@ def configure(path: Path) -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA)
         _ensure_project_columns(conn)
+        _ensure_worker_columns(conn)
+        _ensure_settings_columns(conn)
         _ensure_app_config_columns(conn)
         _ensure_platform_columns(conn)
 
@@ -273,6 +294,24 @@ def _ensure_project_columns(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "UPDATE projects SET bootstrap_enabled = CASE WHEN bootstrap_mode = 'disabled' THEN 0 ELSE 1 END"
             )
+    # M6 分类智能路由：建题时把 CTF category 冗余一份到 project 上，
+    # dispatcher 的 /projects、/projects/{id}、export 因此天然带出分类。
+    if "category" not in columns:
+        conn.execute("ALTER TABLE projects ADD COLUMN category TEXT")
+
+
+def _ensure_worker_columns(conn: sqlite3.Connection) -> None:
+    # worker 技能标签：空数组 = 万能 worker。
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(worker_configs)")}
+    if "categories" not in columns:
+        conn.execute("ALTER TABLE worker_configs ADD COLUMN categories TEXT NOT NULL DEFAULT '[]'")
+
+
+def _ensure_settings_columns(conn: sqlite3.Connection) -> None:
+    # M7：停滞检测 + 通知的可调配置与游标，单行表 JSON 扩展字段。
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(settings)")}
+    if "config_json" not in columns:
+        conn.execute("ALTER TABLE settings ADD COLUMN config_json TEXT")
 
 
 @contextmanager

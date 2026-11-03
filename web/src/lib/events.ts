@@ -29,6 +29,7 @@ const EVENT_KIND_LABELS: Record<string, DictKey> = {
   "project.status_changed": "ev.project.status_changed",
   "project.completed": "ev.project.completed",
   "project.reopened": "ev.project.reopened",
+  "project.stagnant": "ev.project.stagnant",
   "project.deleted": "ev.project.deleted",
   "intent.created": "ev.intent.created",
   "intent.concluded": "ev.intent.concluded",
@@ -62,6 +63,7 @@ export const EVENT_KIND_META: Record<string, EventKindMeta> = {
   "project.status_changed": { label: "", dot: "bg-primary" },
   "project.completed": { label: "", dot: "bg-success" },
   "project.reopened": { label: "", dot: "bg-primary" },
+  "project.stagnant": { label: "", dot: "bg-destructive animate-pulse" },
   "project.deleted": { label: "", dot: "bg-primary" },
   "intent.created": { label: "", dot: "bg-muted-foreground" },
   "intent.concluded": { label: "", dot: "bg-primary/70" },
@@ -118,6 +120,11 @@ export function eventSummary(event: CairnEvent, t: Translate): string {
         : t("ev.writeup.auto");
     case "project.status_changed":
       return `${payload.from} → ${payload.to}`;
+    case "project.stagnant":
+      return t("ev.stagnant.summary", {
+        minutes: String(payload.minutes_idle ?? "?"),
+        intents: String(payload.open_intents ?? "?"),
+      });
     case "project.completed":
       return String(payload.description ?? "").slice(0, 80);
     case "hint.created":
@@ -174,6 +181,26 @@ export function deriveRunningTasks(events: CairnEvent[]): RunningTaskInfo[] {
     }
   }
   return [...running.values()];
+}
+
+/** project.stagnant 事件在「解除信号」出现前一直算停滞中（服务端同一停滞期只发一次）。 */
+export function deriveStagnantProjects(events: CairnEvent[]): Set<string> {
+  const stagnant = new Set<string>();
+  for (const event of events) {
+    if (!event.project_id) continue;
+    if (event.kind === "project.stagnant") {
+      stagnant.add(event.project_id);
+    } else if (
+      event.kind === "intent.concluded" ||
+      event.kind === "hint.created" ||
+      event.kind === "project.reopened" ||
+      event.kind === "project.completed" ||
+      event.kind === "project.status_changed"
+    ) {
+      stagnant.delete(event.project_id);
+    }
+  }
+  return stagnant;
 }
 
 /** "3m" / "1h 24m" style elapsed time between an ISO-ish stamp and now. */

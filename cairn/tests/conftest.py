@@ -120,6 +120,9 @@ class FakeClient:
     def get_project(self, _project_id: str) -> ProjectDetail:
         return self.project
 
+    def export_techniques(self, _project_id: str) -> str:
+        return ""
+
     def conclude(self, project_id: str, intent_id: str, worker: str, description: str) -> ApiResult:
         self.concluded.append((project_id, intent_id, worker, description))
         return ApiResult(200, {"fact": {"id": "f002"}})

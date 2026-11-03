@@ -440,7 +440,7 @@ class DispatcherLoop:
         return self._dispatch_bootstrap(project, intent)
 
     def _dispatch_reason(self, project: ProjectDetail, export_yaml: str, trigger: str) -> bool:
-        selection = self._select_worker(project.project.id, "reason")
+        selection = self._select_worker(project.project.id, "reason", project.project.category)
         worker = selection.worker
         if worker is None:
             self._log_changed(
@@ -509,7 +509,7 @@ class DispatcherLoop:
         return True
 
     def _dispatch_bootstrap(self, project: ProjectDetail, intent: Intent) -> bool:
-        selection = self._select_worker(project.project.id, "bootstrap")
+        selection = self._select_worker(project.project.id, "bootstrap", project.project.category)
         worker = selection.worker
         if worker is None:
             self._log_changed(
@@ -572,7 +572,7 @@ class DispatcherLoop:
         return True
 
     def _dispatch_explore(self, project: ProjectDetail, export_yaml: str, intent: Intent) -> bool:
-        selection = self._select_worker(project.project.id, "explore")
+        selection = self._select_worker(project.project.id, "explore", project.project.category)
         worker = selection.worker
         if worker is None:
             self._log_changed(
@@ -635,7 +635,7 @@ class DispatcherLoop:
         )
         return True
 
-    def _select_worker(self, project_id: str, task_type: str) -> WorkerSelection:
+    def _select_worker(self, project_id: str, task_type: str, category: str | None = None) -> WorkerSelection:
         now = time.time()
         candidates: list[WorkerConfig] = []
         blocked_busy: list[str] = []
@@ -677,7 +677,7 @@ class DispatcherLoop:
                 blocked_rejected=blocked_rejected,
                 blocked_task_type=blocked_task_type,
             )
-        ordered = choose_worker(candidates, running_counts)
+        ordered = choose_worker(candidates, running_counts, category)
         LOG.debug(
             "worker selection project=%s task=%s candidates=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s blocked_task_type=%s chosen=%s",
             project_id,

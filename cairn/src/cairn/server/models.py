@@ -50,6 +50,8 @@ class ProjectMeta(BaseModel):
     bootstrap_enabled: bool
     created_at: str
     reason: ProjectReason | None = None
+    # CTF 分类（web/pwn/...），由建题的 challenge 冗余写入；纯 agent 项目为 None。
+    category: str | None = None
 
 
 class ProjectSummary(ProjectMeta):
@@ -279,6 +281,8 @@ class WorkerConfigOut(BaseModel):
     name: str
     type: str
     task_types: list[str]
+    # 擅长的 CTF 分类；空 = 万能（任意分类都会派给它）。
+    categories: list[str] = Field(default_factory=list)
     max_running: int
     priority: int
     enabled: bool

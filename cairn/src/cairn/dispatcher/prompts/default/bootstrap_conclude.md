@@ -41,3 +41,4 @@ Normal return example:
 ```
 {hints}
 ```
+{techniques_section}

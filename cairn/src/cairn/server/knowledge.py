@@ -1,0 +1,245 @@
+"""M8 复盘知识库：把解过的题沉淀成技法卡，喂给下一场同类题。
+
+三件事：
+1. 沉淀 —— WP 生成成功后（writeup.generate_and_store 尾部钩子）让 LLM 从
+   攻坚记录提炼 1-3 张技法卡落库；失败静默（WP 已成，别让它白干）。
+2. 注入 —— dispatcher 渲染 {techniques_section} 时，server 在
+   /projects/{id}/export?format=techniques 里给出「该分类下的技法卡 TopN」；
+   prompting.techniques_section 通过 load_techniques 拿不到 DB，所以注入走
+   export 端点——dispatcher 拿 export_yaml 的同一处再加一个轻量调用。
+3. 管理 —— UI 增删改查 + 每卡「被注入次数」计数。
+
+技法卡刻意保持小（title + points 两段文本）：注入 prompt 时只拼要点，
+不灌全文，避免把上下文撑爆。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from typing import Any
+
+from cairn.server.db import get_conn
+from cairn.server.services import next_technique_id, record_event, utcnow
+
+LOG = logging.getLogger("cairn.server.knowledge")
+
+# 注入 prompt 的技法卡上限：静态技法要点之外，历史卡只取命中最多的前 3 张。
+MAX_INJECTED_CARDS = 3
+
+# 提炼调用走 writeup 的 LLM 通道，超时给得保守（WP 都等得起，这个更短）。
+DISTILL_TIMEOUT: tuple[float, float] = (10, 180)
+
+DISTILL_SYSTEM_PROMPT = (
+    "你是一名 CTF 战队的知识管理官。请从给定的攻坚记录中提炼可复用的「技法卡」。"
+    "技法卡是下一场同分类题目的弹药：只提炼「换一道同类题也用得上」的通用打法，"
+    "不要复述本题的具体 flag、具体域名、一次性细节。"
+)
+
+DISTILL_PROMPT_TEMPLATE = """请从下面这道 {category} 分类 CTF 题的攻坚记录中，提炼 1-3 张技法卡。
+
+每张技法卡是 JSON 对象：{{"title": "一句话打法名（≤20字）", "points": "要点，2-4 条，每条一行，可含命令/工具名（≤400字）"}}
+
+只输出一个 JSON 数组，不要输出其他内容。
+
+# 攻坚记录（Writeup）
+```
+{writeup}
+```
+"""
+
+
+def distill_from_writeup(challenge_id: str) -> int:
+    """WP 落库后调用：提炼技法卡。返回新增张数；任何失败只打日志。"""
+    try:
+        return _distill_inner(challenge_id)
+    except Exception:  # noqa: BLE001 — 提炼是锦上添花，绝不影响主流程
+        LOG.exception("technique distillation failed for %s", challenge_id)
+        return 0
+
+
+def _distill_inner(challenge_id: str) -> int:
+    from cairn.server.writeup import WriteupError, call_worker_llm, get_stored_writeup, _llm_candidates
+
+    with get_conn() as conn:
+        writeup_row = get_stored_writeup(challenge_id)
+        if writeup_row is None or not writeup_row["markdown"]:
+            return 0
+        challenge = conn.execute(
+            "SELECT id, title, category FROM challenges WHERE id = ?", (challenge_id,)
+        ).fetchone()
+        if challenge is None:
+            return 0
+        # 已经沉淀过的题不再重复提炼（重开再解算新题，WP 重新生成后可再沉淀）
+        existing = conn.execute(
+            "SELECT COUNT(*) AS n FROM technique_cards WHERE source_challenge_id = ?",
+            (challenge_id,),
+        ).fetchone()
+        if existing["n"] > 0:
+            return 0
+        category = challenge["category"]
+
+    markdown = writeup_row["markdown"][:6000]
+    prompt = DISTILL_PROMPT_TEMPLATE.format(category=category, writeup=markdown)
+
+    last_error: Exception | None = None
+    for label, env in _llm_candidates():
+        try:
+            text = call_worker_llm(env, prompt, timeout=DISTILL_TIMEOUT)
+        except WriteupError as exc:
+            LOG.warning("technique distill: worker %s failed: %s", label, exc)
+            last_error = exc
+            continue
+        cards = _parse_cards(text, category)
+        if cards:
+            with get_conn() as conn:
+                stored = _store_cards(
+                    conn, cards, category,
+                    source_challenge_id=challenge_id,
+                    source_title=challenge["title"],
+                )
+            LOG.info("distilled %s technique cards from %s (via %s)", stored, challenge_id, label)
+            return stored
+    if last_error is not None:
+        LOG.warning("technique distill: all workers failed for %s", challenge_id)
+    return 0
+
+
+def _parse_cards(text: str, category: str) -> list[dict[str, str]]:
+    """LLM 输出 → 技法卡列表；解析失败返回空（宽松，不抛）。
+
+    接受三种形态：裸 JSON 数组、{"cards": [...]}、markdown 代码围栏里夹的任一形态。
+    """
+    data: Any = None
+    text = text.strip()
+    # 代码围栏优先剥（LLM 爱加 ```json ... ```）
+    if "```" in text:
+        for segment in text.split("```"):
+            segment = segment.strip()
+            if segment.startswith("json"):
+                segment = segment[4:].strip()
+            if segment.startswith("[") or segment.startswith("{"):
+                text = segment
+                break
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        # 退而求其次：从文本里抠第一个 [...] 或 {...}
+        decoder = json.JSONDecoder()
+        for start_char, cast in (("[", list), ("{", dict)):
+            start = text.find(start_char)
+            if start < 0:
+                continue
+            try:
+                parsed, _ = decoder.raw_decode(text[start:])
+                if isinstance(parsed, cast):
+                    data = parsed
+                    break
+            except json.JSONDecodeError:
+                continue
+    if isinstance(data, dict):
+        data = data.get("cards") or data.get("data") or []
+    if not isinstance(data, list):
+        return []
+    cards: list[dict[str, str]] = []
+    for entry in data[:3]:
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title", "")).strip()
+        points = str(entry.get("points", "")).strip()
+        if not title or not points:
+            continue
+        cards.append({"title": title[:60], "points": points[:800]})
+    return cards
+
+
+def _store_cards(
+    conn: sqlite3.Connection,
+    cards: list[dict[str, str]],
+    category: str,
+    *,
+    source_challenge_id: str | None = None,
+    source_title: str = "",
+    origin: str = "llm",
+) -> int:
+    now = utcnow()
+    stored = 0
+    for card in cards:
+        conn.execute(
+            """
+            INSERT INTO technique_cards (id, category, title, points, source_challenge_id,
+                                         source_title, origin, times_used, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                next_technique_id(conn),
+                category,
+                card["title"],
+                card["points"],
+                source_challenge_id,
+                source_title,
+                origin,
+                now,
+            ),
+        )
+        stored += 1
+    if stored:
+        record_event(
+            conn,
+            "technique.distilled",
+            challenge_id=source_challenge_id,
+            payload={"count": stored, "category": category, "origin": origin},
+        )
+    return stored
+
+
+def cards_for_category(conn: sqlite3.Connection, category: str | None) -> list[dict[str, Any]]:
+    """注入用：该分类的技法卡，最多 MAX_INJECTED_CARDS 张。
+
+    排序：被用得多者优先（实战验证过的打法），同分取新卡。
+    """
+    if not category:
+        return []
+    rows = conn.execute(
+        """
+        SELECT id, title, points, source_title, times_used
+        FROM technique_cards
+        WHERE category = ?
+        ORDER BY times_used DESC, created_at DESC
+        LIMIT ?
+        """,
+        (category, MAX_INJECTED_CARDS),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def render_cards_block(cards: list[dict[str, Any]]) -> str:
+    """技法卡 → prompt 附加块（title + points，紧凑）。"""
+    if not cards:
+        return ""
+    lines = ["", "### 历史技法卡（本战队解同类题沉淀的实战打法）"]
+    for index, card in enumerate(cards, start=1):
+        source = f"（来自「{card['source_title']}」）" if card.get("source_title") else ""
+        lines.append(f"{index}. **{card['title']}**{source}")
+        for point_line in card["points"].splitlines():
+            point_line = point_line.strip()
+            if point_line:
+                lines.append(f"   - {point_line}")
+    return "\n".join(lines) + "\n"
+
+
+def mark_used(conn: sqlite3.Connection, category: str | None) -> None:
+    """该分类被注入一次 → 命中的技法卡 times_used + 1（在 dispatcher 真正拉取时调用）。"""
+    if not category:
+        return
+    conn.execute(
+        """
+        UPDATE technique_cards SET times_used = times_used + 1
+        WHERE id IN (
+            SELECT id FROM technique_cards WHERE category = ?
+            ORDER BY times_used DESC, created_at DESC LIMIT ?
+        )
+        """,
+        (category, MAX_INJECTED_CARDS),
+    )

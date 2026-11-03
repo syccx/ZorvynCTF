@@ -10,6 +10,7 @@ import {
   Coins,
   Crosshair,
   Radio,
+  Snail,
   Trophy,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -36,6 +37,7 @@ import { CATEGORY_META, ALL_CATEGORIES } from "@/lib/categories";
 import {
   clockOf,
   deriveRunningTasks,
+  deriveStagnantProjects,
   elapsedSince,
   eventDot,
   eventLabelKey,
@@ -220,6 +222,14 @@ export default function DashboardPage() {
     () => deriveRunningTasks(events ?? []),
     [events],
   );
+  const stagnantProjectIds = React.useMemo(
+    () => deriveStagnantProjects(events ?? []),
+    [events],
+  );
+  const stagnantCount = React.useMemo(() => {
+    const scopedIds = new Set(scoped.map((c) => c.project_id).filter(Boolean));
+    return [...stagnantProjectIds].filter((id) => scopedIds.has(id)).length;
+  }, [stagnantProjectIds, scoped]);
   const runningTasks = React.useMemo(() => {
     if (effectiveFilter === "all") return allRunningTasks;
     const projectIds = new Set(scoped.map((c) => c.project_id).filter(Boolean));
@@ -287,11 +297,21 @@ export default function DashboardPage() {
 
       <DispatcherBanner status={dispatcher} className="mt-4" />
 
-      <div className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-5">
+      <div className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-6">
         <StatCard icon={Crosshair} label={t("stat.total")} value={total} tone="border-primary/40 bg-primary/10 text-primary" />
         <StatCard icon={Trophy} label={t("stat.solved")} value={solved} tone="border-success/40 bg-success/10 text-success" />
         <StatCard icon={Activity} label={t("stat.running")} value={running} tone="border-primary/40 bg-primary/10 text-primary" />
         <StatCard icon={CirclePause} label={t("stat.paused")} value={paused} tone="border-warning/40 bg-warning/10 text-warning" />
+        <StatCard
+          icon={Snail}
+          label={t("stat.stagnant")}
+          value={stagnantCount}
+          tone={
+            stagnantCount > 0
+              ? "border-destructive/40 bg-destructive/10 text-destructive"
+              : "border-border/40 bg-muted/20 text-muted-foreground"
+          }
+        />
         <StatCard
           icon={Coins}
           label={usage && usage.calls > 0 ? t("stat.tokens.calls", { n: usage.calls }) : t("stat.tokens")}

@@ -16,6 +16,7 @@ from cairn.server.routers import (
     hints,
     importer,
     intents,
+    knowledge,
     projects,
     qa,
     settings,
@@ -29,6 +30,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 EVENT_RETENTION_DAYS = 14
 EVENT_PRUNE_INTERVAL_SECONDS = 6 * 3600
+WATCHDOG_INTERVAL_SECONDS = 600  # M7：停滞扫描 + 通知推送的节奏
 
 
 def _prune_events() -> None:
@@ -83,11 +85,51 @@ def _periodic_housekeeping() -> None:
     threading.Thread(target=loop, name="events-pruner", daemon=True).start()
 
 
+def _run_watchdog_sweep() -> None:
+    """One stagnation scan + notification sweep. All failures are logged, never raised."""
+    import logging
+
+    from cairn.server import notify, stagnation
+
+    log = logging.getLogger("cairn.server.watchdog")
+    with db.get_conn() as conn:
+        settings = stagnation.StagnationSettings.from_config_row(
+            conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()
+        )
+        stagnant = stagnation.handle_stagnant_projects(conn, settings)
+        for entry in stagnant:
+            log.warning(
+                "stagnant project detected project=%s minutes_idle=%s",
+                entry["project_id"],
+                entry["minutes_idle"],
+            )
+        notify.sweep_and_notify(conn)
+
+
+def _periodic_watchdog() -> None:
+    """M7 无人值守：每 10 分钟扫描停滞项目（告警 + 注入换思路 Hint）并推送通知。"""
+    import threading
+    import time
+
+    def loop() -> None:
+        while True:
+            time.sleep(WATCHDOG_INTERVAL_SECONDS)
+            try:
+                _run_watchdog_sweep()
+            except Exception as exc:
+                import logging
+
+                logging.getLogger("cairn.server.watchdog").warning("watchdog sweep failed: %s", exc)
+
+    threading.Thread(target=loop, name="stagnation-watchdog", daemon=True).start()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.configure(db.DEFAULT_DB)
     _startup_housekeeping()
     _periodic_housekeeping()
+    _periodic_watchdog()
     yield
 
 
@@ -110,6 +152,7 @@ app.include_router(attachments.router)
 app.include_router(importer.router)
 app.include_router(stats.router)
 app.include_router(writeup.router)
+app.include_router(knowledge.router)
 app.include_router(qa.router)
 app.include_router(system.router)
 

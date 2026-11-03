@@ -10,6 +10,7 @@ from cairn.dispatcher.prompting import (
     format_open_intents,
     load_prompt,
     render_prompt,
+    techniques_section,
 )
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -113,6 +114,9 @@ def run_reason_task(
                 "fact_ids": format_fact_ids(allowed_fact_ids),
                 "open_intents": format_open_intents(open_intents),
                 "max_intents": str(config.tasks.reason.max_intents),
+                "techniques_section": techniques_section(
+                    project.project.category, client.export_techniques(project.project.id)
+                ),
             },
         )
 

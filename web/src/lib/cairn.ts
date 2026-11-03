@@ -7,11 +7,15 @@ export type WorkerType = "claudecode" | "codex" | "pi" | "mock";
 export type TaskType = "bootstrap" | "reason" | "explore";
 export type ExecutionMode = "container" | "local";
 
+export type WorkerCategory = "web" | "pwn" | "crypto" | "reverse" | "misc" | "other";
+
 export interface WorkerConfigOut {
   id: string;
   name: string;
   type: WorkerType;
   task_types: TaskType[];
+  /** 擅长的 CTF 分类；空 = 万能 worker。 */
+  categories: WorkerCategory[];
   max_running: number;
   priority: number;
   enabled: boolean;
@@ -24,6 +28,7 @@ export interface WorkerUpsert {
   name: string;
   type: WorkerType;
   task_types: TaskType[];
+  categories?: WorkerCategory[];
   max_running: number;
   priority: number;
   enabled: boolean;
@@ -114,6 +119,8 @@ export interface ProjectMeta {
   bootstrap_enabled: boolean;
   created_at: string;
   reason: { worker: string; trigger: string; started_at: string; last_heartbeat_at: string } | null;
+  /** CTF 分类（challenge 冗余写入）；纯 agent 项目为 null。 */
+  category?: string | null;
 }
 
 export interface ProjectSummary extends ProjectMeta {
@@ -621,3 +628,77 @@ export const pruneEvents = (keepDays: number) =>
     "/system/maintenance/prune-events",
     { method: "POST", body: JSON.stringify({ keep_days: keepDays }) },
   );
+
+// ---------------------------------------------------------------- 看门狗（停滞检测 + 通知）
+
+export interface StagnationConfig {
+  enabled: boolean;
+  no_progress_minutes: number;
+  inject_hint: boolean;
+}
+
+export type NotifyTargetType = "ntfy" | "bark" | "wecom" | "webhook";
+
+export interface NotifyTarget {
+  type: NotifyTargetType;
+  url: string;
+  enabled: boolean;
+}
+
+export interface WatchdogConfig {
+  stagnation: StagnationConfig;
+  notifications: { targets: NotifyTarget[] };
+}
+
+export const fetchWatchdogConfig = () =>
+  request<WatchdogConfig>("/settings/watchdog");
+
+export const updateWatchdogConfig = (body: {
+  stagnation?: StagnationConfig;
+  notifications?: { targets: NotifyTarget[] };
+}) =>
+  request<WatchdogConfig>("/settings/watchdog", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+
+export const testNotifyTarget = (body: { type: NotifyTargetType; url: string }) =>
+  request<{ ok: boolean }>("/settings/watchdog/test", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+// ---------------------------------------------------------------- 技法卡（M8 知识库）
+
+export interface TechniqueCard {
+  id: string;
+  category: string;
+  title: string;
+  points: string;
+  source_challenge_id: string | null;
+  source_title: string;
+  origin: "llm" | "manual";
+  times_used: number;
+  created_at: string;
+}
+
+export interface TechniqueCardUpsert {
+  category: string;
+  title: string;
+  points: string;
+  source_title?: string;
+}
+
+export const fetchTechniqueCards = (category?: string) => {
+  const query = category ? `?category=${encodeURIComponent(category)}` : "";
+  return request<TechniqueCard[]>(`/techniques${query}`);
+};
+
+export const createTechniqueCard = (body: TechniqueCardUpsert) =>
+  request<TechniqueCard>("/techniques", { method: "POST", body: JSON.stringify(body) });
+
+export const updateTechniqueCard = (id: string, body: TechniqueCardUpsert) =>
+  request<TechniqueCard>(`/techniques/${id}`, { method: "PUT", body: JSON.stringify(body) });
+
+export const deleteTechniqueCard = (id: string) =>
+  request<void>(`/techniques/${id}`, { method: "DELETE" });

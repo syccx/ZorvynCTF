@@ -17,6 +17,10 @@ WorkerHealthcheckMode = Literal["startup_and_task", "startup_only", "disabled"]
 ExecutionMode = Literal["container", "local"]
 LocalCompletedAction = Literal["keep", "remove"]
 
+# CTF 题目分类。worker 的 categories 为空 = 万能；非空 = 只优先承接这些分类
+# 的项目（仍可承接其他分类，只是排序靠后，见 worker_select）。
+CTF_CATEGORIES: frozenset[str] = frozenset({"web", "pwn", "crypto", "reverse", "misc", "other"})
+
 WORKER_ENV_KEYS: dict[WorkerType, tuple[str, ...]] = {
     "claudecode": (
         "ANTHROPIC_MODEL",
@@ -185,6 +189,7 @@ class WorkerConfig(BaseModel):
     name: str
     type: WorkerType
     task_types: list[TaskType]
+    categories: list[str] = Field(default_factory=list)
     max_running: int = Field(gt=0)
     priority: int = Field(ge=0)
     env: dict[str, str] = Field(default_factory=dict)
@@ -196,6 +201,18 @@ class WorkerConfig(BaseModel):
             raise ValueError("task_types must not be empty")
         if len(set(value)) != len(value):
             raise ValueError("task_types must be unique")
+        return value
+
+    @field_validator("categories")
+    @classmethod
+    def validate_categories(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("categories must be unique")
+        unknown = [category for category in value if category not in CTF_CATEGORIES]
+        if unknown:
+            raise ValueError(
+                f"unknown categories: {', '.join(unknown)} (allowed: {', '.join(sorted(CTF_CATEGORIES))})"
+            )
         return value
 
     @model_validator(mode="after")

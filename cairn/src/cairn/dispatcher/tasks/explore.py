@@ -5,7 +5,7 @@ import time
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.contracts import parse_json_output, validate_explore_payload
-from cairn.dispatcher.prompting import load_prompt, render_prompt
+from cairn.dispatcher.prompting import load_prompt, render_prompt, techniques_section
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
@@ -98,6 +98,9 @@ def run_explore_task(
                 ),
                 "intent_id": intent.id,
                 "intent_description": intent.description,
+                "techniques_section": techniques_section(
+                    project.project.category, client.export_techniques(project.project.id)
+                ),
             },
         )
 
@@ -168,6 +171,7 @@ def run_explore_task(
                     worker,
                     driver,
                     project.project.id,
+                    project.project.category,
                     intent,
                     export_yaml,
                     session,
@@ -215,6 +219,7 @@ def run_explore_task(
                 worker,
                 driver,
                 project.project.id,
+                project.project.category,
                 intent,
                 export_yaml,
                 session,
@@ -250,6 +255,7 @@ def _try_conclude_fallback(
     worker: WorkerConfig,
     driver,
     project_id: str,
+    category: str | None,
     intent: Intent,
     export_yaml: str,
     session: str | None,
@@ -304,6 +310,9 @@ def _try_conclude_fallback(
             ),
             "intent_id": intent.id,
             "intent_description": intent.description,
+            "techniques_section": techniques_section(
+                category, client.export_techniques(project_id)
+            ),
         },
     )
     conclude_argv = driver.build_conclude(worker, prompt, session)

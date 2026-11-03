@@ -28,6 +28,7 @@ import {
   createWorker,
   updateWorker,
   type TaskType,
+  type WorkerCategory,
   type WorkerConfigOut,
   type WorkerUpsert,
   type WorkerType,
@@ -41,6 +42,17 @@ const TASK_TYPE_KEYS: Record<TaskType, DictKey> = {
   bootstrap: "wf.task.bootstrap",
   reason: "wf.task.reason",
   explore: "wf.task.explore",
+};
+
+const ALL_CATEGORIES: WorkerCategory[] = ["web", "pwn", "crypto", "reverse", "misc", "other"];
+
+const CATEGORY_KEYS: Record<WorkerCategory, DictKey> = {
+  web: "cat.web",
+  pwn: "cat.pwn",
+  crypto: "cat.crypto",
+  reverse: "cat.reverse",
+  misc: "cat.misc",
+  other: "cat.other",
 };
 
 interface WorkerFormProps {
@@ -66,6 +78,7 @@ export function WorkerForm({
   const [baseUrl, setBaseUrl] = React.useState("");
   const [apiKey, setApiKey] = React.useState("");
   const [taskTypes, setTaskTypes] = React.useState<TaskType[]>(ALL_TASK_TYPES);
+  const [categories, setCategories] = React.useState<WorkerCategory[]>([]);
   const [maxRunning, setMaxRunning] = React.useState(1);
   const [priority, setPriority] = React.useState(0);
   const [enabled, setEnabled] = React.useState(true);
@@ -85,6 +98,7 @@ export function WorkerForm({
       setBaseUrl(worker.env[inferred.baseUrlKey ?? ""] ?? "");
       setApiKey(worker.env[inferred.apiKeyKey ?? ""] ?? "");
       setTaskTypes(worker.task_types.length ? worker.task_types : ALL_TASK_TYPES);
+      setCategories(worker.categories ?? []);
       setMaxRunning(worker.max_running);
       setPriority(worker.priority);
       setEnabled(worker.enabled);
@@ -100,6 +114,7 @@ export function WorkerForm({
       setBaseUrl("");
       setApiKey("");
       setTaskTypes(ALL_TASK_TYPES);
+      setCategories([]);
       setMaxRunning(1);
       setPriority(0);
       setEnabled(true);
@@ -120,6 +135,14 @@ export function WorkerForm({
       current.includes(taskType)
         ? current.filter((t) => t !== taskType)
         : [...current, taskType]
+    );
+  }
+
+  function toggleCategory(category: WorkerCategory) {
+    setCategories((current) =>
+      current.includes(category)
+        ? current.filter((c) => c !== category)
+        : [...current, category]
     );
   }
 
@@ -145,6 +168,7 @@ export function WorkerForm({
       name: name.trim(),
       type: preset.type as WorkerType,
       task_types: taskTypes,
+      categories,
       max_running: maxRunning,
       priority,
       enabled,
@@ -277,6 +301,33 @@ export function WorkerForm({
                       )}
                     >
                       {t(TASK_TYPE_KEYS[taskType])}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label>{t("wf.categories")}</Label>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {t("wf.categories.desc")}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {ALL_CATEGORIES.map((category) => {
+                  const active = categories.includes(category);
+                  return (
+                    <button
+                      key={category}
+                      type="button"
+                      onClick={() => toggleCategory(category)}
+                      className={cn(
+                        "rounded-full border px-3 py-1 font-mono text-xs transition-colors",
+                        active
+                          ? "border-primary/60 bg-primary/15 text-primary"
+                          : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                      )}
+                    >
+                      {t(CATEGORY_KEYS[category])}
                     </button>
                   );
                 })}

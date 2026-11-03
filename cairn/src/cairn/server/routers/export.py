@@ -153,10 +153,22 @@ def _export_timeline(conn, project_id: str) -> str:
 
 @router.get("/projects/{project_id}/export")
 def export_project(project_id: str, format: str = "yaml"):
-    if format not in ("yaml", "timeline"):
-        raise HTTPException(400, "Supported formats: yaml, timeline")
+    if format not in ("yaml", "timeline", "techniques"):
+        raise HTTPException(400, "Supported formats: yaml, timeline, techniques")
 
     with get_conn() as conn:
+        if format == "techniques":
+            # M8：该项目的分类技法卡块。dispatcher 拿图时顺路取，拼进 {techniques_section}。
+            from cairn.server.knowledge import cards_for_category, mark_used, render_cards_block
+
+            row = conn.execute(
+                "SELECT category FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            category = row["category"] if row is not None else None
+            cards = cards_for_category(conn, category)
+            if cards:
+                mark_used(conn, category)
+            return Response(content=render_cards_block(cards), media_type="text/plain")
         if format == "timeline":
             text = _export_timeline(conn, project_id)
         else:

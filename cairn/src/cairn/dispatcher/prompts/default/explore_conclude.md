@@ -40,3 +40,4 @@ Normal return example:
 ```
 {intent_description}
 ```
+{techniques_section}

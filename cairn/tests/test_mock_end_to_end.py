@@ -49,6 +49,10 @@ class InProcessClient:
         response.raise_for_status()
         return response.text
 
+    def export_techniques(self, project_id: str) -> str:
+        response = self.http.get(f"/projects/{project_id}/export?format=techniques")
+        return response.text if response.status_code == 200 else ""
+
     def heartbeat(self, project_id: str, intent_id: str, worker: str) -> ApiResult:
         return self._post(f"/projects/{project_id}/intents/{intent_id}/heartbeat", {"worker": worker})
 

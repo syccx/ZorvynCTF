@@ -543,6 +543,11 @@ def _run_generation_job(challenge_id: str) -> None:
         LOG.info(
             "writeup for %s ready (by=%s)", challenge_id, record["generated_by"]
         )
+        # M8：WP 成功后提炼技法卡（LLM 版才有提炼价值；兜底版跳过）。
+        if record.get("generated_by") == "llm":
+            from cairn.server.knowledge import distill_from_writeup
+
+            distill_from_writeup(challenge_id)
     except Exception:  # noqa: BLE001 — a failed writeup must never crash a thread visibly
         LOG.exception("writeup generation failed for %s", challenge_id)
     finally:
