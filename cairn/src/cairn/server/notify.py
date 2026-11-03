@@ -107,8 +107,9 @@ def send(target: NotificationTarget, title: str, body: str) -> bool:
         elif target.type == "bark":
             from urllib.parse import quote
 
+            # safe=""：flag/标题常含 "/"，默认 safe="/" 会把它变成路径段导致 Bark 解析错位。
             response = requests.get(
-                f"{target.url.rstrip('/')}/{quote(title)}/{quote(body[:180])}",
+                f"{target.url.rstrip('/')}/{quote(title, safe='')}/{quote(body[:180], safe='')}",
                 timeout=REQUEST_TIMEOUT,
             )
         elif target.type == "wecom":
@@ -174,6 +175,10 @@ def sweep_and_notify(conn: sqlite3.Connection) -> int:
 
     在看门狗线程里调用（拿的是普通连接，自行 commit）。游标与配置同表存储，
     保证重启后不重发、不漏发。
+
+    游标语义：只前移到「所有目标都发送成功」的事件为止——某个目标失败即停止，
+    剩余事件（含失败那条）留给下一轮 sweep。绝不跳过失败事件继续推进，
+    否则渠道短暂宕机窗口内的通知会被永久标记已发。
     """
     targets = load_targets(conn)
     if not targets:
@@ -187,18 +192,30 @@ def sweep_and_notify(conn: sqlite3.Connection) -> int:
     sent = 0
     latest_id = cursor
     for row in rows:
-        latest_id = max(latest_id, row["id"])
         try:
             payload = json.loads(row["payload"]) if row["payload"] else {}
         except (ValueError, TypeError):
             payload = {}
         message = build_message(row["kind"], row["project_id"], payload)
         if message is None:
+            # 不可通知（如 payload 缺字段）也前移：同一行下轮结果相同，重试无意义。
+            latest_id = row["id"]
             continue
         title, body = message
+        delivered = True
         for target in targets:
             if send(target, title, body):
                 sent += 1
+            else:
+                delivered = False
+                break
+        if not delivered:
+            LOG.warning(
+                "notify sweep stopped at event %s (%s); will retry next sweep",
+                row["id"], row["kind"],
+            )
+            break
+        latest_id = row["id"]
     if latest_id > cursor:
         _save_notified_event_id(conn, latest_id)
         conn.commit()

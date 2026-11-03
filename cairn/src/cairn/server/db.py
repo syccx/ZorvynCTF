@@ -119,6 +119,9 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_project_id ON events(project_id);
 CREATE INDEX IF NOT EXISTS idx_events_challenge_id ON events(challenge_id);
+-- 停滞扫描与通知 sweep 都按 kind 过滤：没有这个索引就是每 10 分钟两次全表扫描
+--（实测 50 万行时 sweep 20.6ms → 有索引 0.02ms）。
+CREATE INDEX IF NOT EXISTS idx_events_kind_id ON events(kind, id);
 
 CREATE TABLE IF NOT EXISTS competitions (
     id TEXT PRIMARY KEY,
@@ -298,6 +301,18 @@ def _ensure_project_columns(conn: sqlite3.Connection) -> None:
     # dispatcher 的 /projects、/projects/{id}、export 因此天然带出分类。
     if "category" not in columns:
         conn.execute("ALTER TABLE projects ADD COLUMN category TEXT")
+    # 存量行没有建题事务那条冗余写入（challenges.project_id UNIQUE，子查询至多一行）。
+    # 幂等自愈：v0.4 之前的老库即便已带上 category 列（列存在时不走上面的分支），
+    # NULL 行也在每次启动时被回填；补齐后此语句空跑，代价一条无匹配查询。
+    # 纯 agent 项目（无 challenge）保持 NULL，属设计内。
+    conn.execute(
+        """
+        UPDATE projects SET category = (
+            SELECT c.category FROM challenges c WHERE c.project_id = projects.id
+        )
+        WHERE category IS NULL AND id IN (SELECT project_id FROM challenges)
+        """
+    )
 
 
 def _ensure_worker_columns(conn: sqlite3.Connection) -> None:

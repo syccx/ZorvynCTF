@@ -613,8 +613,6 @@ export default function SettingsPage() {
           </div>
         </Card>
 
-        <WatchdogCard />
-        <KnowledgeCard />
         </div>
 
         <div className="flex items-center gap-3">
@@ -635,6 +633,14 @@ export default function SettingsPage() {
           </Button>
         </div>
       </form>
+
+      {/* WatchdogCard/KnowledgeCard 的输入框各自管理 state，必须留在主 form 之外：
+          在 form 内的话按 Enter 会触发隐式提交，保存的是不含这些改动的主 draft，
+          用户看到「已保存」toast 但卡片改动被静默丢弃。 */}
+      <div className="mt-5 grid items-start gap-5 xl:grid-cols-2">
+        <WatchdogCard />
+        <KnowledgeCard />
+      </div>
 
       <Card className="glass-card mt-5 flex flex-col gap-4 rounded-xl p-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

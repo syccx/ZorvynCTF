@@ -183,7 +183,13 @@ export function deriveRunningTasks(events: CairnEvent[]): RunningTaskInfo[] {
   return [...running.values()];
 }
 
-/** project.stagnant 事件在「解除信号」出现前一直算停滞中（服务端同一停滞期只发一次）。 */
+/**
+ * project.stagnant 事件在「解除信号」出现前一直算停滞中（服务端同一停滞期只发一次）。
+ * 注意：watchdog 注入的 hint（creator === "stagnation-watchdog"）不是真实进展——
+ * 它与 project.stagnant 毫秒级先后落库，若不当解除信号，停滞标记会瞬间自清，
+ * 仪表盘「停滞中」统计恒为 0。只有真实的新 Fact（intent.concluded）、人工/其他
+ * 来源的 hint、或项目状态变化才解除。
+ */
 export function deriveStagnantProjects(events: CairnEvent[]): Set<string> {
   const stagnant = new Set<string>();
   for (const event of events) {
@@ -192,7 +198,8 @@ export function deriveStagnantProjects(events: CairnEvent[]): Set<string> {
       stagnant.add(event.project_id);
     } else if (
       event.kind === "intent.concluded" ||
-      event.kind === "hint.created" ||
+      (event.kind === "hint.created" &&
+        (event.payload as { creator?: string } | null)?.creator !== "stagnation-watchdog") ||
       event.kind === "project.reopened" ||
       event.kind === "project.completed" ||
       event.kind === "project.status_changed"

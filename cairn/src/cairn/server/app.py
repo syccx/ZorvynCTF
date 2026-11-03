@@ -92,6 +92,9 @@ def _run_watchdog_sweep() -> None:
     from cairn.server import notify, stagnation
 
     log = logging.getLogger("cairn.server.watchdog")
+    # 停滞扫描的写入（project.stagnant + hint）与通知发送必须各自独立短事务：
+    # 若共用一个连接，发送 HTTP（每目标最长 5+15s）期间会一直握着未提交的写锁，
+    # 活跃比赛时所有请求线程 busy_timeout 耗尽后全部 500 "database is locked"。
     with db.get_conn() as conn:
         settings = stagnation.StagnationSettings.from_config_row(
             conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()
@@ -103,6 +106,7 @@ def _run_watchdog_sweep() -> None:
                 entry["project_id"],
                 entry["minutes_idle"],
             )
+    with db.get_conn() as conn:
         notify.sweep_and_notify(conn)
 
 
