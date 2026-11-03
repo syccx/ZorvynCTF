@@ -159,7 +159,16 @@ export function WorkerForm({
     const env: Record<string, string> = {};
     if (preset.modelKey && model.trim()) env[preset.modelKey] = model.trim();
     if (preset.baseUrlKey && baseUrl.trim()) env[preset.baseUrlKey] = baseUrl.trim();
-    if (preset.apiKeyKey && apiKey) env[preset.apiKeyKey] = apiKey;
+    if (preset.apiKeyKey) {
+      if (apiKey) {
+        env[preset.apiKeyKey] = apiKey;
+      } else if (worker && worker.env[preset.apiKeyKey]) {
+        // 编辑时清空 = 想保留旧密钥（placeholder 也是这么承诺的）。空串不进 env
+        // 会被后端整体替换语义当成「删掉这个 key」，worker 静默坏掉——回传掩码值，
+        // 后端 _resolve_env_update 识别掩码保留旧值。真想删除密钥：去 extraEnv 里删行。
+        env[preset.apiKeyKey] = worker.env[preset.apiKeyKey];
+      }
+    }
     for (const row of extraEnv) {
       if (row.key.trim()) env[row.key.trim()] = row.value;
     }

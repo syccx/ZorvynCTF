@@ -262,18 +262,25 @@ def test_watchdog_config_update_preserves_cursor(client: TestClient) -> None:
         "/settings/watchdog",
         json={"notifications": {"targets": [{"type": "ntfy", "url": "https://ntfy.sh/x", "enabled": True}]}},
     )
+    # 游标存 counters 表（不与配置共用 config_json）：预置一个游标值
     with db.get_conn() as conn:
         conn.execute(
-            "UPDATE settings SET config_json = json_set(config_json, '$.notifications.last_event_id', 42) WHERE rowid = 1"
+            "INSERT INTO counters (name, value) VALUES ('notify_last_event_id', 42) "
+            "ON CONFLICT(name) DO UPDATE SET value = 42"
         )
         conn.commit()
-    # 再次更新通知配置（不带 last_event_id）→ 游标保留
+    # 更新通知配置 → 游标不受影响（counters 独立存储，配置覆盖碰不到它）
     response = client.put(
         "/settings/watchdog",
         json={"notifications": {"targets": []}},
     )
     assert response.status_code == 200
     with db.get_conn() as conn:
-        row = conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()
-        data = json.loads(row["config_json"])
-    assert data["notifications"]["last_event_id"] == 42
+        row = conn.execute(
+            "SELECT value FROM counters WHERE name = 'notify_last_event_id'"
+        ).fetchone()
+    assert row is not None and row["value"] == 42
+    # 配置里的 notifications 节不应再出现游标字段
+    with db.get_conn() as conn:
+        data = json.loads(conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()["config_json"])
+    assert "last_event_id" not in data.get("notifications", {})

@@ -159,15 +159,22 @@ def export_project(project_id: str, format: str = "yaml"):
     with get_conn() as conn:
         if format == "techniques":
             # M8：该项目的分类技法卡块。dispatcher 拿图时顺路取，拼进 {techniques_section}。
-            from cairn.server.knowledge import cards_for_category, mark_used, render_cards_block
+            # 候选池 → 池内轮选取批（新卡有曝光机会）→ 只对实际注入的卡计数。
+            from cairn.server.knowledge import (
+                cards_for_category,
+                mark_used,
+                render_cards_block,
+                rotate_cards_for_injection,
+            )
 
             row = conn.execute(
                 "SELECT category FROM projects WHERE id = ?", (project_id,)
             ).fetchone()
             category = row["category"] if row is not None else None
-            cards = cards_for_category(conn, category)
+            pool = cards_for_category(conn, category)
+            cards = rotate_cards_for_injection(conn, pool)
             if cards:
-                mark_used(conn, category)
+                mark_used(conn, category, [card["id"] for card in cards])
             return Response(content=render_cards_block(cards), media_type="text/plain")
         if format == "timeline":
             text = _export_timeline(conn, project_id)

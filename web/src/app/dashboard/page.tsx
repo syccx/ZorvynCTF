@@ -29,6 +29,7 @@ import {
   fetchChallenges,
   fetchCompetitions,
   fetchEvents,
+  fetchStagnantProjects,
   fetchUsageStats,
   type CairnEvent,
   type ChallengeCategory,
@@ -37,7 +38,6 @@ import { CATEGORY_META, ALL_CATEGORIES } from "@/lib/categories";
 import {
   clockOf,
   deriveRunningTasks,
-  deriveStagnantProjects,
   elapsedSince,
   eventDot,
   eventLabelKey,
@@ -222,9 +222,16 @@ export default function DashboardPage() {
     () => deriveRunningTasks(events ?? []),
     [events],
   );
+  // 停滞是粘性状态，服务端直接给当前集合（与 M7 看门狗同一套判定）——
+  // 从事件流推导会被 500 条滚动窗口挤出丢失（服务端 6h 冷却内不重发事件）。
+  const { data: stagnant } = useSWR(
+    "stagnant-projects",
+    fetchStagnantProjects,
+    { refreshInterval: 30000 },
+  );
   const stagnantProjectIds = React.useMemo(
-    () => deriveStagnantProjects(events ?? []),
-    [events],
+    () => new Set(stagnant?.project_ids ?? []),
+    [stagnant],
   );
   const stagnantCount = React.useMemo(() => {
     const scopedIds = new Set(scoped.map((c) => c.project_id).filter(Boolean));

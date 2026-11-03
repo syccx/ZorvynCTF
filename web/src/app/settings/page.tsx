@@ -623,9 +623,22 @@ export default function SettingsPage() {
           <Button
             type="button"
             variant="ghost"
-            onClick={() => {
-              setDraft(null);
-              mutate();
+            onClick={async () => {
+              // 等 revalidation 完成，用 fresh 数据回填 draft（置 null 只能等
+              // effect 下一轮回填，若 revalidate 尚未完成会用旧缓存）。
+              const fresh = await mutate();
+              if (!fresh) return;
+              setDraft({
+                runtime: { ...fresh.runtime },
+                tasks: {
+                  bootstrap: { ...fresh.tasks.bootstrap },
+                  reason: { ...fresh.tasks.reason },
+                  explore: { ...fresh.tasks.explore },
+                },
+                container: fresh.container ? { ...fresh.container, cap_add: [...fresh.container.cap_add] } : null,
+                local: fresh.local ? { ...fresh.local } : null,
+                common_env: { ...fresh.common_env },
+              });
             }}
           >
             <RotateCcw className="size-4" />

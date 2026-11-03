@@ -76,6 +76,28 @@ def list_projects():
         ]
 
 
+@router.get("/projects/stagnant")
+def list_stagnant_projects():
+    """当前判定为停滞的项目 id 列表（M7 看门狗同一套判定逻辑）。
+
+    给仪表盘做粘性状态源：停滞是从事件流推导的粘性标记，前端 500 条
+    滚动窗口会被高频事件挤出丢失（服务端 6h 冷却内也不重发事件），
+    由服务端直接暴露当前集合才可靠。与 /projects/{id} 的路由顺序无关
+    （FastAPI 按声明序匹配，此路由声明在 /projects/{project_id} 之前）。
+    """
+    from cairn.server.stagnation import StagnationSettings, find_stagnant_projects
+
+    with get_conn() as conn:
+        settings = StagnationSettings.from_config_row(
+            conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()
+        )
+        stagnant = find_stagnant_projects(conn, settings)
+        return {
+            "project_ids": [entry["project_id"] for entry in stagnant],
+            "entries": stagnant,
+        }
+
+
 @router.post("/projects", response_model=ProjectDetail, status_code=201)
 def create_project(body: CreateProjectRequest):
     with get_conn() as conn:

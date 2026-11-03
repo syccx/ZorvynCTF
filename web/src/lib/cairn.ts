@@ -170,6 +170,25 @@ export class CairnApiError extends Error {
   }
 }
 
+/** 从错误响应体提取人话：FastAPI 422 的 detail 是 {loc,msg}[]，直接 String() 会显示 "[object Object]"。 */
+function extractDetail(data: unknown, fallback: string): string {
+  if (data && typeof data === "object" && "detail" in data) {
+    const raw = (data as { detail: unknown }).detail;
+    if (typeof raw === "string") return raw;
+    if (Array.isArray(raw)) {
+      return raw
+        .map((item) =>
+          item && typeof item === "object" && "msg" in item
+            ? String((item as { msg: unknown }).msg)
+            : String(item),
+        )
+        .join("; ");
+    }
+    if (raw != null) return String(raw);
+  }
+  return fallback;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api/cairn${path}`, {
     ...init,
@@ -185,11 +204,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!response.ok) {
-    const detail =
-      data && typeof data === "object" && "detail" in data
-        ? String((data as { detail: unknown }).detail)
-        : `HTTP ${response.status}`;
-    throw new CairnApiError(response.status, detail);
+    throw new CairnApiError(response.status, extractDetail(data, `HTTP ${response.status}`));
   }
   return data as T;
 }
@@ -242,6 +257,15 @@ export const fetchEvents = (params: {
 };
 
 export const fetchProjects = () => request<ProjectSummary[]>("/projects");
+
+export interface StagnantProjectsResponse {
+  project_ids: string[];
+  entries: { project_id: string; title: string; minutes_idle: number; open_intents: number }[];
+}
+
+/** 当前判定为停滞的项目（服务端判定，粘性状态不随事件窗口挤压丢失）。 */
+export const fetchStagnantProjects = () =>
+  request<StagnantProjectsResponse>("/projects/stagnant");
 
 export const fetchProject = (id: string) =>
   request<ProjectDetail>(`/projects/${id}`);
@@ -492,11 +516,7 @@ export async function uploadAttachment(challengeId: string, file: File) {
   });
   const data = await response.json().catch(() => null);
   if (!response.ok) {
-    const detail =
-      data && typeof data === "object" && "detail" in data
-        ? String((data as { detail: unknown }).detail)
-        : `HTTP ${response.status}`;
-    throw new CairnApiError(response.status, detail);
+    throw new CairnApiError(response.status, extractDetail(data, `HTTP ${response.status}`));
   }
   return data as ChallengeAttachment;
 }

@@ -27,6 +27,9 @@ LOG = logging.getLogger("cairn.server.knowledge")
 
 # 注入 prompt 的技法卡上限：静态技法要点之外，历史卡只取命中最多的前 3 张。
 MAX_INJECTED_CARDS = 3
+# 注入候选池：放宽到每批注入量的 3 倍，rotate_cards_for_injection 池内轮转，
+# 避免 Top3 自我强化把新卡永久挡在注入集合之外。
+TOP_POOL = MAX_INJECTED_CARDS * 3
 
 # 提炼调用走 writeup 的 LLM 通道，超时给得保守（WP 都等得起，这个更短）。
 DISTILL_TIMEOUT: tuple[float, float] = (10, 180)
@@ -198,6 +201,10 @@ def cards_for_category(conn: sqlite3.Connection, category: str | None) -> list[d
     """注入用：该分类的技法卡，最多 MAX_INJECTED_CARDS 张。
 
     排序：被用得多者优先（实战验证过的打法），同分取新卡。
+    候选池放宽到 TOP_POOL（MAX_INJECTED_CARDS 的 3 倍），配合
+    rotate_cards_for_injection 在池内轮转——否则 Top3 自我强化
+    （mark_used 恰好给注入的那 3 张 +1），一旦 3 张卡计数领先，
+    新卡（含人工建的）永远排不进注入集合，知识库对新卡失效。
     """
     if not category:
         return []
@@ -209,7 +216,7 @@ def cards_for_category(conn: sqlite3.Connection, category: str | None) -> list[d
         ORDER BY times_used DESC, created_at DESC
         LIMIT ?
         """,
-        (category, MAX_INJECTED_CARDS),
+        (category, TOP_POOL),
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -229,9 +236,22 @@ def render_cards_block(cards: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def mark_used(conn: sqlite3.Connection, category: str | None) -> None:
-    """该分类被注入一次 → 命中的技法卡 times_used + 1（在 dispatcher 真正拉取时调用）。"""
+def mark_used(conn: sqlite3.Connection, category: str | None, card_ids: list[str] | None = None) -> None:
+    """技法卡被注入一次 → 计数 +1。
+
+    card_ids 显式指定本次注入的卡（export 端点从 rotate 结果传入）；
+    未指定时退回旧语义（Top-Pool 各 +1，仅为兼容旧调用方）。只对
+    实际参与注入的卡计数，计数才配得上「实战验证过」这个排序含义。
+    """
     if not category:
+        return
+    if card_ids:
+        placeholders = ",".join("?" for _ in card_ids)
+        conn.execute(
+            f"UPDATE technique_cards SET times_used = times_used + 1 "
+            f"WHERE id IN ({placeholders}) AND category = ?",
+            (*card_ids, category),
+        )
         return
     conn.execute(
         """
@@ -243,3 +263,31 @@ def mark_used(conn: sqlite3.Connection, category: str | None) -> None:
         """,
         (category, MAX_INJECTED_CARDS),
     )
+
+
+_ROTATION_COUNTER = "technique_injection_round"
+
+
+def rotate_cards_for_injection(
+    conn: sqlite3.Connection, cards: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """从候选池里轮转选出一批注入卡（≤ MAX_INJECTED_CARDS 张）。
+
+    池不大于每批注入量时全取（轮转无意义）。轮转游标存 counters 表，
+    服务端单写者（export 端点线程），counters 单行 UPDATE 原子推进。
+    解决「富者愈富」：候选池内每轮换一批上场，新卡也有曝光机会，
+    曝光带来使用，使用再抬排序——飞轮转起来而不是锁死在最初 3 张。
+    """
+    if len(cards) <= MAX_INJECTED_CARDS:
+        return cards
+    row = conn.execute(
+        "SELECT value FROM counters WHERE name = ?", (_ROTATION_COUNTER,)
+    ).fetchone()
+    start = (int(row["value"]) if row is not None else 0) % len(cards)
+    picked = [cards[(start + offset) % len(cards)] for offset in range(MAX_INJECTED_CARDS)]
+    conn.execute(
+        "INSERT INTO counters (name, value) VALUES (?, ?) "
+        "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        (_ROTATION_COUNTER, start + MAX_INJECTED_CARDS),
+    )
+    return picked

@@ -24,15 +24,16 @@ LOG = logging.getLogger("cairn.server.notify")
 
 REQUEST_TIMEOUT = (5, 15)
 
+# 通知标题：key 即要推送的事件 kind（NOTIFIED_KINDS 由它推导，单一事实源）。
+_TITLE_MAP = {
+    "challenge.flag_recorded": "🚩 Flag 记录",
+    "platform.submitted": "📤 平台提交",
+    "project.stagnant": "🐌 项目停滞",
+    "project.completed": "✅ 题目结题",
+}
+
 # 哪些事件要推送。题目解出/平台提交失败/停滞是用户明确关心的三件事。
-NOTIFIED_KINDS = frozenset(
-    {
-        "challenge.flag_recorded",  # flag 被记录（payload.result 区分 correct/wrong/pending）
-        "platform.submitted",       # 平台回传结果
-        "project.stagnant",         # 停滞告警
-        "project.completed",        # 题目结题
-    }
-)
+NOTIFIED_KINDS = frozenset(_TITLE_MAP)
 
 
 @dataclass(slots=True)
@@ -73,15 +74,9 @@ def load_targets(conn: sqlite3.Connection) -> list[NotificationTarget]:
 
 def build_message(kind: str, project_id: str | None, payload: dict) -> tuple[str, str] | None:
     """(title, body) for an event; None = not worth notifying."""
-    title_map = {
-        "challenge.flag_recorded": "🚩 Flag 记录",
-        "platform.submitted": "📤 平台提交",
-        "project.stagnant": "🐌 项目停滞",
-        "project.completed": "✅ 题目结题",
-    }
-    if kind not in title_map:
+    if kind not in _TITLE_MAP:
         return None
-    title = title_map[kind]
+    title = _TITLE_MAP[kind]
     name = payload.get("title") or project_id or "?"
     if kind == "challenge.flag_recorded":
         body = f"{name}\nflag: {payload.get('flag', '?')}\n结果: {payload.get('result', '?')}"
@@ -139,41 +134,37 @@ def test_target(target: NotificationTarget) -> dict:
     return {"ok": ok}
 
 
+_NOTIFY_CURSOR_COUNTER = "notify_last_event_id"
+
+
 def _latest_notified_event_id(conn: sqlite3.Connection) -> int:
     """Cursor for the notify loop: scan only events newer than the last sweep.
 
-    存在 settings.config_json.notifications.last_event_id，与目标配置同处落库。
+    存 counters 表（notify_last_event_id）——不与 watchdog 配置共用 config_json：
+    游标每 10 分钟写一次、配置偶尔由 UI 写，两处「读-改-写」同一 JSON 串会
+    互相覆盖（游标回退→重复推送 / 用户配置被静默回滚）。counters 是单行
+    UPDATE，天然原子。
     """
-    row = conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()
-    if row is None or not row["config_json"]:
+    row = conn.execute(
+        "SELECT value FROM counters WHERE name = ?", (_NOTIFY_CURSOR_COUNTER,)
+    ).fetchone()
+    if row is None:
         return 0
-    try:
-        data = json.loads(row["config_json"])
-    except (ValueError, TypeError):
-        return 0
-    value = data.get("notifications", {}).get("last_event_id", 0)
-    return int(value) if isinstance(value, int) and value >= 0 else 0
+    return int(row["value"]) if row["value"] >= 0 else 0
 
 
 def _save_notified_event_id(conn: sqlite3.Connection, event_id: int) -> None:
-    row = conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()
-    data: dict = {}
-    if row is not None and row["config_json"]:
-        try:
-            data = json.loads(row["config_json"])
-        except (ValueError, TypeError):
-            data = {}
-    data.setdefault("notifications", {})["last_event_id"] = event_id
     conn.execute(
-        "UPDATE settings SET config_json = ? WHERE rowid = 1",
-        (json.dumps(data, ensure_ascii=False),),
+        "INSERT INTO counters (name, value) VALUES (?, ?) "
+        "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        (_NOTIFY_CURSOR_COUNTER, event_id),
     )
 
 
 def sweep_and_notify(conn: sqlite3.Connection) -> int:
     """Send notifications for new notifiable events; returns sent count.
 
-    在看门狗线程里调用（拿的是普通连接，自行 commit）。游标与配置同表存储，
+    在看门狗线程里调用（拿的是普通连接，自行 commit）。游标存 counters 表，
     保证重启后不重发、不漏发。
 
     游标语义：只前移到「所有目标都发送成功」的事件为止——某个目标失败即停止，

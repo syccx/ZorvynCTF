@@ -183,33 +183,6 @@ export function deriveRunningTasks(events: CairnEvent[]): RunningTaskInfo[] {
   return [...running.values()];
 }
 
-/**
- * project.stagnant 事件在「解除信号」出现前一直算停滞中（服务端同一停滞期只发一次）。
- * 注意：watchdog 注入的 hint（creator === "stagnation-watchdog"）不是真实进展——
- * 它与 project.stagnant 毫秒级先后落库，若不当解除信号，停滞标记会瞬间自清，
- * 仪表盘「停滞中」统计恒为 0。只有真实的新 Fact（intent.concluded）、人工/其他
- * 来源的 hint、或项目状态变化才解除。
- */
-export function deriveStagnantProjects(events: CairnEvent[]): Set<string> {
-  const stagnant = new Set<string>();
-  for (const event of events) {
-    if (!event.project_id) continue;
-    if (event.kind === "project.stagnant") {
-      stagnant.add(event.project_id);
-    } else if (
-      event.kind === "intent.concluded" ||
-      (event.kind === "hint.created" &&
-        (event.payload as { creator?: string } | null)?.creator !== "stagnation-watchdog") ||
-      event.kind === "project.reopened" ||
-      event.kind === "project.completed" ||
-      event.kind === "project.status_changed"
-    ) {
-      stagnant.delete(event.project_id);
-    }
-  }
-  return stagnant;
-}
-
 /** "3m" / "1h 24m" style elapsed time between an ISO-ish stamp and now. */
 export function elapsedSince(stamp: string, now = Date.now()): string {
   const then = Date.parse(stamp.endsWith("Z") ? stamp : `${stamp}Z`);

@@ -171,9 +171,56 @@ def test_cards_for_category_ranking_and_cap(client: TestClient) -> None:
         conn.commit()
     with db.get_conn() as conn:
         cards = knowledge.cards_for_category(conn, "web")
-    assert len(cards) == knowledge.MAX_INJECTED_CARDS
-    assert cards[0]["title"] == "card-0"  # times_used 最高
-    assert [card["title"] for card in cards] == ["card-0", "card-1", "card-2"]
+    # 候选池放宽到 TOP_POOL（排序仍按 times_used DESC），池内由
+    # rotate_cards_for_injection 轮转取注入批——防 Top3 自我强化。
+    # 卡数少于 TOP_POOL 时返回全部。
+    assert len(cards) == 5
+    assert [card["title"] for card in cards] == ["card-0", "card-1", "card-2", "card-3", "card-4"]
+
+
+def test_rotate_cards_for_injection_round_robin(client: TestClient) -> None:
+    """池 > 注入量时轮转：连取三批，第一批 tc0-2、第二批 tc3-4+tc0，第三批 tc1-3。"""
+    with db.get_conn() as conn:
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO technique_cards (id, category, title, points, times_used, created_at)"
+                " VALUES (?, 'web', ?, 'p', ?, ?)",
+                (f"tc{i:03d}", f"card-{i}", 5 - i, f"2026-01-0{min(i + 1, 9)}T00:00:00Z"),
+            )
+        # 轮转游标是全局 counters——其他测试可能已推过，归零保证确定性
+        conn.execute("DELETE FROM counters WHERE name = 'technique_injection_round'")
+        conn.commit()
+        pool = knowledge.cards_for_category(conn, "web")
+        first = knowledge.rotate_cards_for_injection(conn, pool)
+        second = knowledge.rotate_cards_for_injection(conn, pool)
+        third = knowledge.rotate_cards_for_injection(conn, pool)
+    assert [c["title"] for c in first] == ["card-0", "card-1", "card-2"]
+    assert [c["title"] for c in second] == ["card-3", "card-4", "card-0"]
+    assert [c["title"] for c in third] == ["card-1", "card-2", "card-3"]
+    # 池不大于注入量时全取，不轮转
+    with db.get_conn() as conn:
+        small = knowledge.rotate_cards_for_injection(conn, pool[:2])
+    assert [c["title"] for c in small] == ["card-0", "card-1"]
+
+
+def test_mark_used_only_counts_injected_cards(client: TestClient) -> None:
+    """显式 card_ids 时只对实际注入的卡计数，池内其他卡不动。"""
+    with db.get_conn() as conn:
+        for i in range(4):
+            conn.execute(
+                "INSERT INTO technique_cards (id, category, title, points, times_used, created_at)"
+                " VALUES (?, 'web', ?, 'p', 0, ?)",
+                (f"tc{i:03d}", f"card-{i}", f"2026-01-0{min(i + 1, 9)}T00:00:00Z"),
+            )
+        conn.commit()
+        knowledge.mark_used(conn, "web", ["tc000", "tc001"])
+        conn.commit()
+        rows = {
+            row["id"]: row["times_used"]
+            for row in conn.execute("SELECT id, times_used FROM technique_cards")
+        }
+    assert rows["tc000"] == 1 and rows["tc001"] == 1
+    assert rows["tc002"] == 0 and rows["tc003"] == 0
 
 
 def test_mark_used_increments_hit_cards(client: TestClient) -> None:

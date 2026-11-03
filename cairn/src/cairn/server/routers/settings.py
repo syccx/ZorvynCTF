@@ -68,18 +68,17 @@ class WatchdogUpdateRequest(BaseModel):
 
 @router.put("/settings/watchdog")
 def update_watchdog_settings(body: WatchdogUpdateRequest):
-    """整体覆盖 stagnation / notifications 两个配置节（UI 发全量，避免半更新语义）。"""
+    """整体覆盖 stagnation / notifications 两个配置节（UI 发全量，避免半更新语义）。
+
+    notify 游标存 counters 表，不再随 config_json 走——这里覆盖 notifications
+    节不会影响游标，天然无「配置覆盖丢游标」问题。
+    """
     with get_conn() as conn:
         data = _read_config_json(conn)
         if body.stagnation is not None:
             data["stagnation"] = body.stagnation
         if body.notifications is not None:
-            # last_event_id 游标不随配置覆盖丢失
-            cursor = data.get("notifications", {}).get("last_event_id", 0)
-            merged = dict(body.notifications)
-            if "last_event_id" not in merged:
-                merged["last_event_id"] = cursor
-            data["notifications"] = merged
+            data["notifications"] = dict(body.notifications)
         conn.execute(
             "UPDATE settings SET config_json = ? WHERE rowid = 1",
             (json.dumps(data, ensure_ascii=False),),

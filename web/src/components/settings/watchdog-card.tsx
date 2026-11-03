@@ -50,12 +50,18 @@ export function WatchdogCard() {
   const [testingUrl, setTestingUrl] = React.useState<string | null>(null);
   const { t } = useLang();
 
+  // 用「数据版本号」而非 null-guard 回填：null-guard 在 Reset（置 null 再等
+  // revalidate）时会立刻用旧缓存回填并把 guard 堵死，表单永远显示旧值。
+  // 数据每变一次回填一次，Reset 后等到的 fresh 数据自然覆盖表单。
+  const backfilledRef = React.useRef<string | null>(null);
   React.useEffect(() => {
-    if (data && stagnation === null) {
-      setStagnation({ ...data.stagnation });
-      setTargets(data.notifications.targets.map((entry) => ({ ...entry })));
-    }
-  }, [data, stagnation]);
+    if (!data) return;
+    const version = `${data.stagnation.no_progress_minutes}:${data.stagnation.enabled}:${data.stagnation.inject_hint}:${data.notifications.targets.length}`;
+    if (backfilledRef.current === version) return;
+    backfilledRef.current = version;
+    setStagnation({ ...data.stagnation });
+    setTargets(data.notifications.targets.map((entry) => ({ ...entry })));
+  }, [data]);
 
   if (isLoading || !stagnation) {
     return (
@@ -254,9 +260,15 @@ export function WatchdogCard() {
           type="button"
           variant="ghost"
           size="sm"
-          onClick={() => {
-            setStagnation(null);
-            mutate();
+          onClick={async () => {
+            // 等 revalidation 完成拿 fresh 数据——直接回填，不依赖 null-guard effect
+            //（置 null 后旧缓存下一帧就回填，guard 堵死，永远显示旧值）。
+            const fresh = await mutate();
+            if (fresh) {
+              setStagnation({ ...fresh.stagnation });
+              setTargets(fresh.notifications.targets.map((entry) => ({ ...entry })));
+              backfilledRef.current = `${fresh.stagnation.no_progress_minutes}:${fresh.stagnation.enabled}:${fresh.stagnation.inject_hint}:${fresh.notifications.targets.length}`;
+            }
           }}
         >
           <RotateCcw className="size-4" />
