@@ -123,8 +123,13 @@ def _store_deduped(
     now = utcnow()
     stored = 0
     with get_conn() as conn:
+        # 同题多卡防挤车：一张既有卡只接收本题的第一张蒸馏卡，
+        # 后续卡即使相似也排它（FLUXVAULT 实测 kb_t007 被连灌两行佐证）。
+        merged_targets: set[str] = set()
         for card in cards:
-            similar = kb_bridge.find_similar_card(card["title"], card["points"], conn)
+            similar = kb_bridge.find_similar_card(
+                card["title"], card["points"], conn, exclude_ids=merged_targets
+            )
             if similar is not None:
                 existing = conn.execute(
                     "SELECT points FROM technique_cards WHERE id = ?", (similar["id"],)
@@ -136,11 +141,13 @@ def _store_deduped(
                         "distill dedup: merge skipped for %s (points at cap %s)",
                         similar["id"], kb_bridge.POINTS_MERGE_CAP,
                     )
+                    merged_targets.add(similar["id"])
                     continue
                 conn.execute(
                     "UPDATE technique_cards SET points = points || ? WHERE id = ?",
                     (addition, similar["id"]),
                 )
+                merged_targets.add(similar["id"])
                 record_event(
                     conn, "technique.distill_merged",
                     challenge_id=challenge_id,

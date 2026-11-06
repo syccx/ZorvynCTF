@@ -575,22 +575,35 @@ POINTS_MERGE_CAP = 2000
 
 
 def find_similar_card(
-    title: str, points: str, conn: Any = None
+    title: str,
+    points: str,
+    conn: Any = None,
+    exclude_ids: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """在 technique_cards 里找与 (title, points) 最相似的既有卡。
 
-    评分：kb_bridge._tokens（中文 2-gram + 英文词）对 title 权重 2x、points 1x，
-    重合率 = overlap / sqrt(|query|)。超过 DEDUP_THRESHOLD 返回最相似卡
-    （含 id/title/origin/score），否则 None。conn 为 None 时开临时只读连接。
+    评分（v3，FLUXVAULT 误判后重做）——IDF 加权余弦相似度：
+    - 卡正文剔除「实战佐证」行再分词：佐证是合并行为自己写进去的，参与
+      打分会自我强化（实测 0.697 → 1.982 滚雪球）；
+    - 纯数字 token 忽略（模数 251、端口 8080 不构成主题）；
+    - IDF 权重代替覆盖率阈值：64 张卡的小语料撑不起「泛词」频率统计
+      （「密钥」df=5 才 8%，但照样无区分度），改用 ln(N/(1+df)) 让
+      到处出现的词自然轻、领域词（jwks/heap/tcache）自然重；
+    - 余弦分母同时归一 query 与卡两侧：长卡不再靠 token 多吸分
+      （旧公式只归一 query，AES 大卡把 0.517 顶成 0.617）。
+
+    exclude_ids：同题多卡合并时传入已合并目标，防止两张蒸馏卡挤进同一张
+    既有卡（FLUXVAULT 实测 kb_t007 被连灌两行佐证）。
 
     设计上只做「拦截建议」：调用方（knowledge.distill）决定拦下后怎么办
     （跳过蒸馏 / 在既有卡上追加实战佐证），本函数不写库。
     """
-    query = f"{title} {points}"
-    q_toks = _tokens(query)
-    if not q_toks:
+    import math
+
+    q_title = {t for t in _tokens(title) if not t.isdigit()}
+    q_body = {t for t in _tokens(points) if not t.isdigit()}
+    if not q_title and not q_body:
         return None
-    q_title = _tokens(title)
 
     own_conn = conn is None
     if own_conn:
@@ -599,25 +612,65 @@ def find_similar_card(
         cm = get_conn()
         conn = cm.__enter__()
     try:
-        best: dict[str, Any] | None = None
-        best_score = 0.0
-        for row in conn.execute(
-            "SELECT id, title, points, origin FROM technique_cards"
-        ):
-            title_toks = _tokens(row["title"])
-            body_toks = _tokens(row["points"])
-            overlap = len(q_title & title_toks) * 2.0 + len(q_toks & body_toks)
-            denom = (len(q_toks) + 2 * len(q_title)) ** 0.5
-            score = overlap / denom if denom else 0.0
-            if score > best_score:
-                best_score = score
-                best = {
-                    "id": row["id"], "title": row["title"],
-                    "origin": row["origin"], "score": round(score, 3),
-                }
-        if best is not None and best_score >= DEDUP_THRESHOLD:
-            return best
-        return None
+        rows = [
+            (row["id"], row["title"], row["points"], row["origin"])
+            for row in conn.execute(
+                "SELECT id, title, points, origin FROM technique_cards"
+            )
+        ]
     finally:
         if own_conn:
             conn.close()
+            own_conn = False
+            conn = None
+
+    card_token_sets: list[tuple[str, set[str], set[str], str]] = []
+    df: dict[str, int] = {}
+    for cid, ctitle, cpoints, corigin in rows:
+        body = "\n".join(
+            line for line in cpoints.split("\n") if "实战佐证" not in line
+        )
+        t_toks = {t for t in _tokens(ctitle) if not t.isdigit()}
+        b_toks = {t for t in _tokens(body) if not t.isdigit()}
+        card_token_sets.append((cid, t_toks, b_toks, corigin))
+        for tok in t_toks | b_toks:
+            df[tok] = df.get(tok, 0) + 1
+
+    total_cards = max(1, len(rows))
+
+    def _idf(tok: str) -> float:
+        # +1 平滑；钳到非负垫底 0.1（df=N 时 ln 项为负，负权重会污染并集分母）
+        return max(math.log(total_cards / (1 + df.get(tok, 0))), 0.0) + 0.1
+
+    # 语料外词（df=0）直接弃权——标准检索做法：query 里任何卡都没有的 token
+    # 不构成相似证据，留在分母里只会虚增范数（小语料下权重 0.79 vs 命中词
+    # 0.1 倒挂，真相似也被压成 miss）。Jaccard 分母 = 并集，天然双向归一，
+    # 长卡不再靠 token 多吸分。
+    q_title = {t for t in q_title if df.get(t, 0) > 0}
+    q_body = {t for t in q_body if df.get(t, 0) > 0}
+    if not q_title and not q_body:
+        return None
+
+    def _wjaccard(q_toks: set[str], c_toks: set[str]) -> float:
+        if not q_toks or not c_toks:
+            return 0.0
+        inter = q_toks & c_toks
+        if not inter:
+            return 0.0
+        num = sum(_idf(t) for t in inter)
+        den = sum(_idf(t) for t in q_toks | c_toks)
+        return num / den if den else 0.0
+
+    best: dict[str, Any] | None = None
+    best_score = 0.0
+    title_by_id = {cid: ctitle for cid, ctitle, _, _ in rows}
+    for cid, t_toks, b_toks, corigin in card_token_sets:
+        if exclude_ids and cid in exclude_ids:
+            continue
+        score = _wjaccard(q_title, t_toks) * 2.0 + _wjaccard(q_body, b_toks)
+        if score > best_score:
+            best_score = score
+            best = {"id": cid, "title": title_by_id[cid], "origin": corigin, "score": round(score, 3)}
+    if best is not None and best_score >= DEDUP_THRESHOLD:
+        return best
+    return None

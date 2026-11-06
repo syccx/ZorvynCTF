@@ -94,6 +94,94 @@ def test_find_similar_threshold_boundary(conn) -> None:
         assert similar["score"] >= kb_bridge.DEDUP_THRESHOLD
 
 
+# --------------------------------------------------------------------- v3 回归：FLUXVAULT 误判翻案
+# FLUXVAULT（控制流扁平化 misc 题）蒸馏卡曾连灌 kb_t007-jwt-confusion 两行佐证：
+# score 0.697→1.147 自我强化——佐证行参与打分 + 小语料下「密钥」等低频泛词撞车。
+# v3 用 IDF 加权 Jaccard 替代重合计数，以下用例固化翻案结果，防回归。
+# 注意：IDF/语料外词弃权按生产语料（几十张卡）设计，两三张卡的迷你库下
+# df 统计必然失真——所以本组用例带 8 张分散主题的背景卡，模拟真实库规模。
+
+
+_V3_BACKGROUND_CARDS = [
+    ("kb_bg1", "PNG 宽高修复", "信号: IHDR CRC 异常\n步骤: 爆破宽高，重算 CRC 校正图片尺寸"),
+    ("kb_bg2", "音频频谱隐写", "信号: mp3 频谱异常\n步骤: Audacity 看频谱图，隐写数据藏在高频段"),
+    ("kb_bg3", "RSA 共模攻击", "信号: 同模数双密文\n步骤: extended gcd 求 s,t，恢复明文 m"),
+    ("kb_bg4", "SSTI 模板注入", "信号: 渲染参数回显异常\n步骤: {{7*7}} 探测，jinja payload 读文件"),
+    ("kb_bg5", "SQL 布尔盲注", "信号: 页面真假两种响应\n步骤: 逐字符二分注入，substr 配 ascii 抽数据"),
+    ("kb_bg6", "XSS 打管理员 cookie", "信号: 反射点无过滤\n步骤: img onerror 外带 cookie，bot 平台收货"),
+    ("kb_bg7", "迷宫最短路 BFS", "信号: 走迷宫大图\n步骤: BFS 求最短路径，坐标换步序输出"),
+    ("kb_bg8", "zip 伪加密修复", "信号: 解压报 bad password\n步骤: 改压缩源文件目录标志位，恢复真加密状态"),
+]
+
+
+def _insert_v3_cards(conn) -> None:
+    """插入 v3 回归用目标卡 + 背景卡（背景卡刻意避开 A/B 组 query 的领域词）。"""
+    _insert_card(
+        conn, "kb_jwt", "JWT 算法混淆攻击",
+        "信号: JWT 双 token 鉴权\n步骤: RS256 公钥当 HS256 密钥重签，从 jwks 端点取公钥，pyjwt 重签替换 cookie",
+    )
+    _insert_card(
+        conn, "kb_aes", "AES 加密参数还原",
+        "信号: 前端加密参数\n步骤: 拆 ECB 轮函数还原密钥编排，未拆轮时挂 loader 补环境取 key/iv",
+    )
+    _insert_card(
+        conn, "kb_stack", "栈迁移 pivot 构造",
+        "信号: gadget 碎片不足\n步骤: leave; ret 迁移栈到 bss，先溢出 ebp 再借 leave 换栈",
+    )
+    for card_id, title, points in _V3_BACKGROUND_CARDS:
+        _insert_card(conn, card_id, title, points)
+
+
+def test_v3_fluxvault_dedup_cases_miss(conn) -> None:
+    """A 组：语义无关的蒸馏卡（状态机/扁平化题）不得命中 JWT/AES/栈迁移卡。"""
+    _insert_v3_cards(conn)
+    conn.commit()
+    for title, points, in [
+        ("状态机密钥还原", "1. 对每个输入序列手工模拟自动机转移\n2. 转移冲突处用后继状态回推密钥位\n3. 交叉校验还原出的状态图与程序输出一致"),
+        ("重建状态迁移图", "1. 以 (state, input) 为节点枚举全部迁移边\n2. 用拓扑序排布节点还原原始状态机\n3. 对非法迁移标记为异常状态"),
+        ("后端校验确认", "1. 对前端绕过场景逐一重放请求验证服务端校验\n2. 比对响应差异确认后端是否真正校验\n3. 记录校验点清单供后续绕过参考"),
+    ]:
+        similar = kb_bridge.find_similar_card(title, points, conn)
+        assert similar is None, f"「{title}」误判命中 {similar['id']} (score={similar['score']})"
+
+
+def test_v3_true_similar_still_hits(conn) -> None:
+    """B 组：真同主题的蒸馏卡必须命中既有卡（防误杀回归）。"""
+    _insert_card(
+        conn, "kb_pop", "PHP 反序列化 POP 链构造",
+        "信号: unserialize 参数可控\n步骤: 枚举魔术方法 __destruct/__wakeup 起找可达调用点，phpggc 生成链种子，属性逃逸绕过长度限制",
+    )
+    _insert_v3_cards(conn)
+    conn.commit()
+    pop = kb_bridge.find_similar_card(
+        "PHP 魔术方法链构造",
+        "1. 从 __destruct/__wakeup 等魔术方法入口起寻找可达调用点\n2. 用 phpggc 生成POP链种子\n3. 注意属性逃逸绕过长度限制",
+        conn,
+    )
+    assert pop is not None and pop["id"] == "kb_pop"
+    jwt = kb_bridge.find_similar_card(
+        "JWT 密钥混淆攻击",
+        "1. 把 RS256 公钥当作 HS256 密钥签名\n2. 用 jwks 端点或证书文件取公钥\n3. 改完头用 pyjwt 重签并替换 cookie",
+        conn,
+    )
+    assert jwt is not None and jwt["id"] == "kb_jwt"
+
+
+def test_v3_exclude_ids_blocks_same_target(conn) -> None:
+    """C 组：同题多卡合并时 exclude_ids 排除已合并目标，防连灌佐证。"""
+    _insert_v3_cards(conn)
+    conn.commit()
+    hit = kb_bridge.find_similar_card(
+        "JWT 密钥混淆攻击", "1. 把 RS256 公钥当作 HS256 密钥签名\n2. 用 jwks 端点取公钥", conn
+    )
+    assert hit is not None and hit["id"] == "kb_jwt"
+    excluded = kb_bridge.find_similar_card(
+        "JWT 密钥混淆攻击", "1. 把 RS256 公钥当作 HS256 密钥签名\n2. 用 jwks 端点取公钥",
+        conn, exclude_ids={"kb_jwt"},
+    )
+    assert excluded is None
+
+
 # --------------------------------------------------------------------- _store_deduped 端到端
 
 def test_store_deduped_merges_into_similar_card(client, monkeypatch) -> None:
