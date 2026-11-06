@@ -28,6 +28,20 @@ class ContainerManager:
     def close(self) -> None:
         self._client.close()
 
+    def ping(self) -> bool:
+        """Docker daemon 可达性探测。
+
+        Windows 上 Docker Desktop 中途退出时，docker-py 的 npipe 传输抛裸
+        pywintypes.error（非 DockerException 子类），任务路径接不住 → 每
+        个任务派发后崩一次（dispatcher-error.log 里 1546 条）。这里把一切
+        异常都视为不可达，由 loop 侧走与启动时相同的「等待重试」路径。
+        """
+        try:
+            self._client.ping()
+            return True
+        except Exception:  # noqa: BLE001 — pywintypes.error 等传输层异常不是 DockerException
+            return False
+
     DEFAULT_ATTACHMENTS_SUBPATH = Path(".local/share/cairn/attachments")
     CONTAINER_ATTACHMENTS_MOUNT = "/home/kali/attachments"
 

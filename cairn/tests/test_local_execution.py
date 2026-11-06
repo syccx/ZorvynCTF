@@ -129,6 +129,7 @@ def test_local_backend_creates_isolated_project_dir(tmp_path: Path) -> None:
     assert backend.container_name("proj_001") == str(tmp_path / "proj_001")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses `sh -c`; worker CLIs run on POSIX hosts")
 def test_local_backend_merges_host_env_with_worker_env(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("CAIRN_HOST_VAR", "host")
     backend = LocalBackend(LocalConfig(workspace_root=str(tmp_path)))
@@ -146,6 +147,7 @@ def test_local_backend_merges_host_env_with_worker_env(tmp_path: Path, monkeypat
     assert result.stdout == "host-worker"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses `sh -c`; worker CLIs run on POSIX hosts")
 def test_local_common_env_reaches_worker_subprocess(tmp_path: Path, monkeypatch) -> None:
     # common_env (e.g. an outbound proxy) merges into every worker's env and must survive
     # all the way to the host subprocess in local mode.

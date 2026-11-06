@@ -217,3 +217,56 @@ def test_init_with_unreachable_server_falls_back_to_file(tmp_path: Path) -> None
         assert loop.config.workers[0].name == "fallback"
     finally:
         loop.close()
+
+
+# --------------------------------------------------------------------- Docker 中途挂掉
+
+class _FakeManager:
+    """容器管理器替身：ping 可控，close 记录调用。"""
+
+    def __init__(self, alive: bool):
+        self.alive = alive
+        self.closed = False
+
+    def ping(self) -> bool:
+        return self.alive
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_ensure_container_manager_drops_dead_manager(caplog) -> None:
+    """Docker 运行中挂掉：manager 被 drop 置 None → 下 tick 走初始化重试路径。"""
+    loop, _ = _loop([])
+    loop.config = DispatchConfig.from_payload(
+        {**_payload(), "server": SERVER, "runtime": {**_payload()["runtime"], "execution": "container"}}
+    )
+    dead = _FakeManager(alive=False)
+    loop.container_manager = dead
+    with caplog.at_level("WARNING", logger="cairn.dispatcher.scheduler.loop"):
+        assert loop._ensure_container_manager() is False
+    assert loop.container_manager is None
+    assert dead.closed  # 旧 manager 被显式关闭
+    assert any("docker daemon lost" in record.message for record in caplog.records)
+
+
+def test_ensure_container_manager_keeps_live_manager() -> None:
+    loop, _ = _loop([])
+    loop.config = DispatchConfig.from_payload(
+        {**_payload(), "server": SERVER, "runtime": {**_payload()["runtime"], "execution": "container"}}
+    )
+    alive = _FakeManager(alive=True)
+    loop.container_manager = alive
+    assert loop._ensure_container_manager() is True
+    assert loop.container_manager is alive
+    assert not alive.closed
+
+
+def test_ensure_container_manager_local_mode_short_circuits() -> None:
+    loop, _ = _loop([])
+    loop.config = DispatchConfig.from_payload(
+        {**_payload(), "server": SERVER, "runtime": {**_payload()["runtime"], "execution": "local"}}
+    )
+    # local 模式不做 ping（容器管理器都不该被碰）
+    loop.container_manager = _FakeManager(alive=False)
+    assert loop._ensure_container_manager() is True

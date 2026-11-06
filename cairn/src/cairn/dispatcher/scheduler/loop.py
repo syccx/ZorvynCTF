@@ -1079,11 +1079,26 @@ class DispatcherLoop:
 
         local 模式直接放行；container 模式若初始化失败则保持 None 并每 tick 重试，
         去重告警避免刷屏，恢复后清除告警状态。
+        已初始化的 manager 也要 ping：Docker Desktop 可能在运行中途退出
+        （Windows npipe 抛 pywintypes.error，任务路径接不住），此时丢弃
+        manager 走与启动时相同的等待重试路径。
         """
         if self.config.runtime.execution == "local":
             return True
         if self.container_manager is not None:
-            return True
+            if self.container_manager.ping():
+                return True
+            self._log_changed(
+                "docker-unavailable",
+                logging.WARNING,
+                "docker daemon lost mid-run, dropping container backend and retrying",
+            )
+            try:
+                self.container_manager.close()
+            except Exception:  # noqa: BLE001 — 传输已死，close 失败无所谓
+                pass
+            self.container_manager = None
+            return False
         try:
             self.container_manager = ContainerManager(self.config.container)  # type: ignore[arg-type]
         except DockerException as exc:
