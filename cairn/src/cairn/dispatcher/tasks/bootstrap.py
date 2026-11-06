@@ -9,7 +9,7 @@ from cairn.dispatcher.contracts import (
     validate_bootstrap_conclude_payload,
     validate_bootstrap_execute_payload,
 )
-from cairn.dispatcher.prompting import format_hints, load_prompt, render_prompt, techniques_section
+from cairn.dispatcher.prompting import format_hints, load_prompt, render_prompt, kb_section, techniques_section
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
@@ -400,13 +400,16 @@ def _bootstrap_prompt_replacements(project: ProjectDetail, client: CairnClient |
         for hint in project.hints
     ]
     cards_block = ""
+    kb_block = ""
     if client is not None:
         cards_block = client.export_techniques(project.project.id)
+        kb_block = client.kb_hint(project.project.id)
     return {
         "origin": facts.get("origin", ""),
         "goal": facts.get("goal", ""),
         "hints": format_hints(hints),
         "techniques_section": techniques_section(project.project.category, cards_block),
+        "kb_section": kb_section(kb_block),
     }
 
 

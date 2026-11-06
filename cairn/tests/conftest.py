@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from dataclasses import dataclass, field
 
 from cairn.dispatcher.config import DispatchConfig
@@ -7,6 +9,12 @@ from cairn.dispatcher.protocol.client import ApiResult
 from cairn.dispatcher.workers.base import DriverResult
 from cairn.dispatcher.workers.health import HealthResult
 from cairn.server.models import Fact, Hint, Intent, ProjectDetail, ProjectMeta
+
+# P4 KB 预热线程在测试里必须关：TestClient 每次启动都会触发 lifespan，
+# 后台线程构建 13s 的全量索引既拖慢套件，又与 reset_cache 竞态。
+# 强制赋值而非 setdefault：外部环境（如 shell 里 export 过 1）不得影响套件。
+# 需要 warmup 行为的用例（test_kb_dedup 的 warmup 测试）自行调函数验证。
+os.environ["CAIRN_KB_WARMUP"] = "0"
 
 
 def make_config() -> DispatchConfig:
@@ -121,6 +129,9 @@ class FakeClient:
         return self.project
 
     def export_techniques(self, _project_id: str) -> str:
+        return ""
+
+    def kb_hint(self, _project_id: str) -> str:
         return ""
 
     def conclude(self, project_id: str, intent_id: str, worker: str, description: str) -> ApiResult:

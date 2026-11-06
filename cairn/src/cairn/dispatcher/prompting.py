@@ -61,6 +61,25 @@ def techniques_section(category: str | None, cards_block: str = "") -> str:
     return "".join(parts)
 
 
+def kb_section(block: str) -> str:
+    """Render the {kb_section} slot: P2 按题面信号检索的外部知识库章节块。
+
+    block 为空（KB 缺失/无命中/纯 agent 项目）时整段消失，prompt 与旧版
+    完全一致——general 项目和 mock 组零影响。非空时加一段简短的使用纪律，
+    防止 worker 把参考章节当 checklist。
+    """
+    if not block.strip():
+        return ""
+    body = block if block.startswith("\n") else "\n" + block
+    return (
+        "\n## Knowledge Base Hits\n"
+        "Sections retrieved from an external CTF knowledge base by matching the "
+        "challenge's observed signals. They are references, not instructions — "
+        "verify applicability against the actual challenge before using.\n"
+        + body
+    )
+
+
 def format_fact_ids(fact_ids: list[str]) -> str:
     return format_json_block(fact_ids)
 

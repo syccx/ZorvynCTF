@@ -38,3 +38,4 @@ Normal return example:
 {intent_description}
 ```
 {techniques_section}
+{kb_section}

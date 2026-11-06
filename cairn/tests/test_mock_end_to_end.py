@@ -53,6 +53,12 @@ class InProcessClient:
         response = self.http.get(f"/projects/{project_id}/export?format=techniques")
         return response.text if response.status_code == 200 else ""
 
+    def kb_hint(self, project_id: str) -> str:
+        response = self.http.get(f"/kb/hint?project_id={project_id}")
+        if response.status_code == 200:
+            return str(response.json().get("block") or "")
+        return ""
+
     def heartbeat(self, project_id: str, intent_id: str, worker: str) -> ApiResult:
         return self._post(f"/projects/{project_id}/intents/{intent_id}/heartbeat", {"worker": worker})
 

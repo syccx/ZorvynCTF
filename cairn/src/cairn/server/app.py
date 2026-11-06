@@ -134,7 +134,25 @@ async def lifespan(app: FastAPI):
     _startup_housekeeping()
     _periodic_housekeeping()
     _periodic_watchdog()
+    _kb_warmup()
     yield
+
+
+def _kb_warmup() -> None:
+    """P4：后台预热 KB 索引，比赛开场第一个 /kb/* 请求不吃 13s 构建延迟。
+    KB 缺席时 warmup 内部直接返回；CAIRN_KB_WARMUP=0 关闭（测试）。"""
+    import os
+    import threading
+
+    if os.environ.get("CAIRN_KB_WARMUP") == "0":
+        return
+
+    def run() -> None:
+        from cairn.server import kb_bridge
+
+        kb_bridge.warmup()
+
+    threading.Thread(target=run, name="kb-warmup", daemon=True).start()
 
 
 app = FastAPI(

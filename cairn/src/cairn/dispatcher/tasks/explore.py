@@ -5,7 +5,7 @@ import time
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
 from cairn.dispatcher.contracts import parse_json_output, validate_explore_payload
-from cairn.dispatcher.prompting import load_prompt, render_prompt, techniques_section
+from cairn.dispatcher.prompting import kb_section, load_prompt, render_prompt, techniques_section
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
@@ -101,6 +101,7 @@ def run_explore_task(
                 "techniques_section": techniques_section(
                     project.project.category, client.export_techniques(project.project.id)
                 ),
+                "kb_section": kb_section(client.kb_hint(project.project.id)),
             },
         )
 

@@ -90,6 +90,25 @@ class CairnClient:
             LOG.warning("techniques export unreachable project=%s: %s", project_id, exc)
         return ""
 
+    def kb_hint(self, project_id: str) -> str:
+        """P2：按题面信号在 KB 命中的章节块（/kb/hint 的 block 字段）。
+
+        与 export_techniques 同款宽松纪律：KB 缺失、网络抖动、字段缺失
+        一律返回空串，任务照跑。"""
+        try:
+            response = self._session().get(
+                self._url("/kb/hint"),
+                params={"project_id": project_id},
+                timeout=self._timeout,
+            )
+            if response.status_code == 200:
+                payload = response.json()
+                return str(payload.get("block") or "")
+            LOG.warning("kb hint failed project=%s status=%s", project_id, response.status_code)
+        except (requests.RequestException, ValueError) as exc:
+            LOG.warning("kb hint unreachable project=%s: %s", project_id, exc)
+        return ""
+
     def get_events(
         self,
         *,

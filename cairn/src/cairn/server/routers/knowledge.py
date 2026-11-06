@@ -99,6 +99,114 @@ def delete_card(card_id: str):
         conn.execute("DELETE FROM technique_cards WHERE id = ?", (card_id,))
 
 
+# --------------------------------------------------------------------- KB 桥（P2/P3）
+
+def _challenge_query_text(row) -> str:
+    """challenge 行 → 检索 query。SKILL.md 纪律：查证据（特征词），不查题名。"""
+    parts = [row["description"] or "", row["title"] or ""]
+    return " ".join(p for p in parts if p.strip())[:600]
+
+
+@router.get("/kb/hint")
+def kb_hint(project_id: str | None = None, q: str | None = None):
+    """按题面信号在 Des-CTF-Knowledge 里检索章节，返回 {kb_section} 渲染块。
+
+    两种用法：
+    - dispatcher（P2）：传 project_id，服务端取 challenge 的 description+title
+      当 query，category 做领域加成；
+    - 人工/worker（P3）：传 q 直接检索（可再带 category）。
+
+    KB 缺失/读挂 → 200 + 空块（kb_hint_available=false）：知识库是锦上添花，
+    对端拿空串直接跳过，绝不因它失败。
+    """
+    from cairn.server import kb_bridge
+
+    category: str | None = None
+    query = (q or "").strip()
+    if project_id:
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT c.title, c.description, c.category
+                FROM challenges c WHERE c.project_id = ?
+                """,
+                (project_id,),
+            ).fetchone()
+            if row is None:
+                # 纯 agent 项目（无 challenge）：没有题面信号可查，空块。
+                return {"kb_hint_available": False, "block": "", "reason": "no_challenge"}
+        if not query:
+            query = _challenge_query_text(row)
+        category = row["category"]
+
+    if not query:
+        return {"kb_hint_available": False, "block": "", "reason": "no_query"}
+
+    outcome = kb_bridge.search_sections(query, category)
+    results = outcome.get("results") or []
+    block = kb_bridge.build_kb_hint(query, category)
+    return {
+        "kb_hint_available": bool(results),
+        "query": query,
+        "domain_guess": kb_bridge.detect_domain(query)[0],
+        "results": results,
+        "block": block,
+        # KB 不可用时的原因（目录缺失/索引失败），可用时为 None——
+        # 操作员排查「为什么没命中」直接看这里。
+        "error": outcome.get("error"),
+    }
+
+
+@router.get("/kb/search")
+def kb_search(q: str, category: str | None = None, limit: int = 8):
+    """混合检索：专题章节 + 历史 WP + 失败尝试（P3 worker 自助入口）。
+
+    worker 在容器里 curl 本端点（network_mode=host 直达 server）。只读、
+    无副作用；limit 上限 20 防止单次拉爆。
+    """
+    from cairn.server import kb_bridge
+
+    query = (q or "").strip()
+    if not query:
+        raise HTTPException(422, "q is required")
+    return kb_bridge.search_all(query, category, limit=limit)
+
+
+@router.get("/kb/payload")
+def kb_payload(vuln: str):
+    """按漏洞类型取 KB 的 PAYLOAD-CHEATSHEET 节正文。
+
+    vuln 支持别名（sql/ssti/rce/deser…），未命中返回 available 列表供
+    调用方纠正。正文截断 3000 字符并附原文行号。
+    """
+    from cairn.server import kb_bridge
+
+    key = (vuln or "").strip()
+    if not key:
+        raise HTTPException(422, "vuln is required")
+    return kb_bridge.payload_section(key)
+
+
+@router.get("/kb/wp")
+def kb_wp(q: str, contest: str | None = None, year: int | None = None, limit: int = 8):
+    """检索历史 WP（frontmatter 结构化过滤）。
+
+    q 全文打分；contest/year 为可选过滤（如 contest=KCTF&year=2023）。
+    返回文件名 + one_liner，worker 需要细节时按文件名精读原文。
+    """
+    from cairn.server import kb_bridge
+
+    query = (q or "").strip()
+    if not query:
+        raise HTTPException(422, "q is required")
+    hits = kb_bridge.search_wp(query, limit=limit)
+    if contest:
+        hits = [h for h in hits if contest.lower() in h["contest"].lower()]
+    if year is not None:
+        hits = [h for h in hits if str(h["year"]) == str(year)]
+    return {"query": query, "count": len(hits), "results": hits}
+
+
 # --------------------------------------------------------------------- 赛事归档
 
 @router.get("/competitions/{competition_id}/archive")

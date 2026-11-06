@@ -96,13 +96,9 @@ def _distill_inner(challenge_id: str) -> int:
             continue
         cards = _parse_cards(text, category)
         if cards:
-            with get_conn() as conn:
-                stored = _store_cards(
-                    conn, cards, category,
-                    source_challenge_id=challenge_id,
-                    source_title=challenge["title"],
-                )
-            LOG.info("distilled %s technique cards from %s (via %s)", stored, challenge_id, label)
+            stored = _store_deduped(cards, category, challenge_id, challenge["title"])
+            if stored:
+                LOG.info("distilled %s technique cards from %s (via %s)", stored, challenge_id, label)
             return stored
     if last_error is not None:
         LOG.warning("technique distill: all workers failed for %s", challenge_id)
@@ -110,6 +106,60 @@ def _distill_inner(challenge_id: str) -> int:
         # 全部候选成功返回但没解析出任何卡：不打日志的话，「为什么没沉淀」无从排查。
         LOG.warning("technique distill: no cards parsed from any worker for %s", challenge_id)
     return 0
+
+
+def _store_deduped(
+    cards: list[dict[str, str]], category: str, challenge_id: str, challenge_title: str
+) -> int:
+    """P4 蒸馏去重：与库内既有卡逐张比对，高度重合的不落库、改为追加实战佐证。
+
+    返回实际新增张数。追加佐证的卡记事件 technique.distill_merged，UI/复盘
+    可追溯「这道题的经验并进了哪张卡」。佐证追加有总量上限（POINTS_MERGE_CAP）：
+    热点卡反复合并会把 points 撑到失控，prompt 预算比佐证完整性更重要——
+    佐证被丢弃时原经验仍在 WP 与 distill_merged 事件里。
+    """
+    from cairn.server import kb_bridge
+
+    now = utcnow()
+    stored = 0
+    with get_conn() as conn:
+        for card in cards:
+            similar = kb_bridge.find_similar_card(card["title"], card["points"], conn)
+            if similar is not None:
+                existing = conn.execute(
+                    "SELECT points FROM technique_cards WHERE id = ?", (similar["id"],)
+                ).fetchone()
+                addition = f"\n[实战佐证 {challenge_title}] {card['points']}"[:400]
+                current_len = len(existing["points"]) if existing is not None else 0
+                if existing is None or current_len + len(addition) > kb_bridge.POINTS_MERGE_CAP:
+                    LOG.info(
+                        "distill dedup: merge skipped for %s (points at cap %s)",
+                        similar["id"], kb_bridge.POINTS_MERGE_CAP,
+                    )
+                    continue
+                conn.execute(
+                    "UPDATE technique_cards SET points = points || ? WHERE id = ?",
+                    (addition, similar["id"]),
+                )
+                record_event(
+                    conn, "technique.distill_merged",
+                    challenge_id=challenge_id,
+                    payload={
+                        "into_card": similar["id"], "similar_title": similar["title"],
+                        "score": similar["score"],
+                    },
+                )
+                LOG.info(
+                    "distill dedup: card for %s merged into %s (score=%.2f)",
+                    challenge_id, similar["id"], similar["score"],
+                )
+                continue
+            stored += _store_cards(
+                conn, [card], category,
+                source_challenge_id=challenge_id,
+                source_title=challenge_title,
+            )
+    return stored
 
 
 def _parse_cards(text: str, category: str) -> list[dict[str, str]]:

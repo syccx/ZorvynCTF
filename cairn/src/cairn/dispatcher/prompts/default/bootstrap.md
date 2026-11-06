@@ -39,3 +39,4 @@ Only return the following after you have confirmed that Goal has been satisfied:
 {hints}
 ```
 {techniques_section}
+{kb_section}
