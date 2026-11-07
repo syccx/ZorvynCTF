@@ -113,7 +113,10 @@ def test_codex_check_health_hits_responses(monkeypatch) -> None:
     assert captured["headers"]["Authorization"] == "Bearer k"
 
 
-def test_codex_wire_api_chat_hits_chat_completions(monkeypatch) -> None:
+def test_codex_wire_api_chat_config_still_pings_responses(monkeypatch) -> None:
+    """旧配置 CODEX_WIRE_API=chat：健康检查也统一走 /responses（与 CLI 行为一致）。
+    chat-completions-only 网关对裸 HTTP /responses 会 502，但 codex 0.118 CLI
+    自己的 /responses 请求能通——健康语义跟着 CLI 走。"""
     captured = _capture_post(monkeypatch, _Resp(200))
     worker = _worker(
         "codex",
@@ -123,8 +126,46 @@ def test_codex_wire_api_chat_hits_chat_completions(monkeypatch) -> None:
     result = CodexDriver().check_health(worker, timeout=5)
 
     assert result.ok
-    assert captured["url"] == "http://api/v1/chat/completions"
-    assert captured["json"]["messages"] == [{"role": "user", "content": "ping"}]
+    assert captured["url"] == "http://api/v1/responses"
+
+
+def test_codex_check_health_falls_back_to_chat_on_responses_502(monkeypatch) -> None:
+    """FHL 型网关：裸 /responses 502 但 /chat/completions 200 → 判健康。
+    codex CLI 自己的 /responses 会话请求在这类网关上实际能通（自带重试），
+    网关层 502 不代表 CLI 不可用——健康检查不能比 CLI 更悲观。"""
+    posts: list[dict] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None, proxies=None):
+        posts.append(url)
+        if url.endswith("/responses"):
+            return _Resp(502, "error code: 502")
+        return _Resp(200, "{}")
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    worker = _worker("codex", {"CODEX_BASE_URL": "http://api/v1", "OPENAI_API_KEY": "k", "CODEX_MODEL": "m"})
+
+    result = CodexDriver().check_health(worker, timeout=5)
+
+    assert result.ok
+    assert posts == [
+        "http://api/v1/responses",
+        "http://api/v1/chat/completions",
+    ]
+
+
+def test_codex_check_health_no_fallback_on_connection_error(monkeypatch) -> None:
+    """网络层异常（连接拒绝/超时，status=None）：不 fallback，直接判负——
+    网络不通时 chat fallback 只会白烧一个超时时长。"""
+    def boom(url, headers=None, json=None, timeout=None, proxies=None):
+        raise requests.ConnectionError("no route to host")
+
+    monkeypatch.setattr(requests, "post", boom)
+    worker = _worker("codex", {"CODEX_BASE_URL": "http://api/v1", "OPENAI_API_KEY": "k", "CODEX_MODEL": "m"})
+
+    result = CodexDriver().check_health(worker, timeout=5)
+
+    assert not result.ok
+    assert result.status is None
 
 
 def test_pi_check_health_openai_completions_uses_chat_completions(monkeypatch) -> None:

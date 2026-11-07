@@ -6,11 +6,20 @@ from cairn.dispatcher.workers.health import HealthResult, http_ping, proxies_fro
 
 
 def _wire_api(env: dict[str, str]) -> str:
-    """Wire protocol the provider endpoint speaks: "responses" (OpenAI Responses,
-    the default) or "chat" (OpenAI Chat Completions — FHL, Ollama /v1, and other
-    gateways that reject /responses outright)."""
+    """Wire protocol the provider endpoint speaks. Only "responses" is supported.
+
+    codex CLI 0.118 removed wire_api="chat" entirely — passing it makes the CLI
+    die at config parse ("`wire_api = \"chat\"` is no longer supported"), which
+    read as an infinite dispatch/failed loop. FHL-style Chat-Completions-only
+    gateways 502 on /responses from raw HTTP, but codex 0.118's own /responses
+    requests work against them (verified: FHL gateway, exit 0), so "responses"
+    is the only wire we emit.
+    """
     wire = (env.get("CODEX_WIRE_API") or "responses").strip().lower()
-    return wire if wire in ("responses", "chat") else "responses"
+    if wire == "chat":
+        # 过渡兼容：老配置里的 chat 静默升级为 responses（CLI 已不支持 chat）。
+        return "responses"
+    return wire if wire == "responses" else "responses"
 
 
 def _ping_body(env: dict[str, str], wire: str) -> tuple[str, dict]:
@@ -28,6 +37,29 @@ def _ping_body(env: dict[str, str], wire: str) -> tuple[str, dict]:
     }
 
 
+def _provider_config_args(env: dict[str, str]) -> list[str]:
+    """codex -c overrides shared by execute and conclude.
+
+    wire_api 恒为 responses（codex 0.118 删除了 chat wire；见 _wire_api）。
+    env_key=OPENAI_API_KEY 让 CLI 从环境变量取 key——0.118 的自定义 provider
+    不需要 ~/.codex/auth.json（实测容器内无 auth.json、exit 0）。
+    """
+    return [
+        "-c",
+        'model_provider="cairn"',
+        "-c",
+        'model_providers.cairn.name="cairn"',
+        "-c",
+        'model_providers.cairn.wire_api="responses"',
+        "-c",
+        'model_reasoning_effort="high"',
+        "-c",
+        f'model_providers.cairn.base_url="{env["CODEX_BASE_URL"]}"',
+        "-c",
+        'model_providers.cairn.env_key="OPENAI_API_KEY"',
+    ]
+
+
 class CodexDriver(RegexSessionDriver):
     type_name = "codex"
 
@@ -39,18 +71,40 @@ class CodexDriver(RegexSessionDriver):
 
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
         env = worker.env
-        wire = _wire_api(env)
-        path, body = _ping_body(env, wire)
-        return http_ping(
+        headers = {
+            "Authorization": f"Bearer {env['OPENAI_API_KEY']}",
+            "content-type": "application/json",
+        }
+        proxies = proxies_from_env(env)
+        path, body = _ping_body(env, "responses")
+        result = http_ping(
             f"{env['CODEX_BASE_URL']}{path}",
-            headers={
-                "Authorization": f"Bearer {env['OPENAI_API_KEY']}",
-                "content-type": "application/json",
-            },
+            headers=headers,
             json_body=body,
             timeout=timeout,
-            proxies=proxies_from_env(env),
+            proxies=proxies,
         )
+        if result.ok:
+            return result
+        if result.status is None:
+            # None = 网络层异常（连接拒绝/DNS/超时，requests 抛 RequestException
+            # 而非返回响应）。这与网关无关，fallback 同样会死在网络上，直接判负。
+            return result
+        # /responses 非 2xx：部分网关（FHL 实测）不实现 Responses API 的裸
+        # HTTP 形态——502 只是网关层面，codex CLI 0.118 自己的 /responses
+        # 会话请求照样能通（CLI 自带重试与流式协商）。此时改探
+        # /chat/completions，2xx 说明网关活着、key 有效，判健康。
+        chat_path, chat_body = _ping_body(env, "chat")
+        fallback = http_ping(
+            f"{env['CODEX_BASE_URL']}{chat_path}",
+            headers=headers,
+            json_body=chat_body,
+            timeout=timeout,
+            proxies=proxies,
+        )
+        if fallback.ok:
+            return fallback
+        return result  # 两者都失败：保留 /responses 的原始错误（更贴近 CLI 视角）
 
     def describe_health(self, worker: WorkerConfig) -> str:
         wire = _wire_api(worker.env)
@@ -69,7 +123,6 @@ class CodexDriver(RegexSessionDriver):
                 ]
             )
         env = worker.env
-        wire = _wire_api(env)
         return DriverResult(
             argv=[
                 "codex",
@@ -77,18 +130,7 @@ class CodexDriver(RegexSessionDriver):
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--model",
                 env["CODEX_MODEL"],
-                "-c",
-                'model_provider="cairn"',
-                "-c",
-                'model_providers.cairn.name="cairn"',
-                "-c",
-                f'model_providers.cairn.wire_api="{wire}"',
-                "-c",
-                'model_reasoning_effort="high"',
-                "-c",
-                f'model_providers.cairn.base_url="{env["CODEX_BASE_URL"]}"',
-                "-c",
-                'model_providers.cairn.env_key="OPENAI_API_KEY"',
+                *_provider_config_args(env),
                 "--",
                 prompt,
             ]
@@ -106,7 +148,6 @@ class CodexDriver(RegexSessionDriver):
                 prompt,
             ]
         env = worker.env
-        wire = _wire_api(env)
         return [
             "codex",
             "exec",
@@ -115,18 +156,7 @@ class CodexDriver(RegexSessionDriver):
             "--dangerously-bypass-approvals-and-sandbox",
             "--model",
             env["CODEX_MODEL"],
-            "-c",
-            'model_provider="cairn"',
-            "-c",
-            'model_providers.cairn.name="cairn"',
-            "-c",
-            f'model_providers.cairn.wire_api="{wire}"',
-            "-c",
-            'model_reasoning_effort="high"',
-            "-c",
-            f'model_providers.cairn.base_url="{env["CODEX_BASE_URL"]}"',
-            "-c",
-            'model_providers.cairn.env_key="OPENAI_API_KEY"',
+            *_provider_config_args(env),
             "--",
             prompt,
         ]

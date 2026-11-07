@@ -136,7 +136,9 @@ def test_codex_driver_execute_argv_passes_model_endpoint_and_prompt() -> None:
     assert argv[-2:] == ["--", "prompt"]
 
 
-def test_codex_driver_wire_api_chat_switches_protocol() -> None:
+def test_codex_driver_wire_api_chat_upgrades_to_responses() -> None:
+    """codex CLI 0.118 删除了 wire_api=chat（config parse 直接炸）。
+    旧配置里的 chat 静默升级为 responses，绝不把 chat 传给 CLI。"""
     worker = WorkerConfig.model_validate(
         {
             "name": "codex",
@@ -155,4 +157,5 @@ def test_codex_driver_wire_api_chat_switches_protocol() -> None:
 
     argv = CodexDriver().build_execute(worker, "prompt", None).argv
 
-    assert 'model_providers.cairn.wire_api="chat"' in argv
+    assert 'model_providers.cairn.wire_api="responses"' in argv
+    assert 'model_providers.cairn.wire_api="chat"' not in argv
