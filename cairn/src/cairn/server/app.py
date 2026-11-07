@@ -106,6 +106,19 @@ def _run_watchdog_sweep() -> None:
                 entry["project_id"],
                 entry["minutes_idle"],
             )
+        # worker 连续失败告警（同事务写入 worker.failing，通知走下一轮 sweep）
+        failing = stagnation.find_failing_workers(conn)
+        for entry in failing:
+            from cairn.server.services import record_event
+
+            record_event(conn, "worker.failing", project_id=entry["project_id"], payload=entry)
+            log.error(
+                "worker failing streak worker=%s outcomes=%s",
+                entry["worker"],
+                entry["outcomes"],
+            )
+        if failing:
+            conn.commit()
     with db.get_conn() as conn:
         notify.sweep_and_notify(conn)
 

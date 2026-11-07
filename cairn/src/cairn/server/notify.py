@@ -30,6 +30,7 @@ _TITLE_MAP = {
     "platform.submitted": "📤 平台提交",
     "project.stagnant": "🐌 项目停滞",
     "project.completed": "✅ 题目结题",
+    "worker.failing": "🔥 Worker 连续失败",
 }
 
 # 哪些事件要推送。题目解出/平台提交失败/停滞是用户明确关心的三件事。
@@ -85,6 +86,13 @@ def build_message(kind: str, project_id: str | None, payload: dict) -> tuple[str
         body = f"{name}\n平台提交{'成功' if ok else '失败'}: {payload.get('detail', '')}"
     elif kind == "project.stagnant":
         body = f"{name}\n已 {payload.get('minutes_idle', '?')} 分钟无进展，剩余未认领意图 {payload.get('open_intents', '?')} 个"
+    elif kind == "worker.failing":
+        outcomes = " → ".join(str(o) for o in payload.get("outcomes", []))
+        body = (
+            f"worker: {payload.get('worker', '?')}\n"
+            f"连续 {payload.get('streak', '?')} 次任务失败: {outcomes}\n"
+            f"项目: {name}\n多半是配置/网关/key 的系统性故障，需要人工介入。"
+        )
     else:  # project.completed
         body = f"{name}\n{payload.get('description', '')}"[:500]
     return title, body

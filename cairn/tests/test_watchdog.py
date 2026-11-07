@@ -284,3 +284,93 @@ def test_watchdog_config_update_preserves_cursor(client: TestClient) -> None:
     with db.get_conn() as conn:
         data = json.loads(conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()["config_json"])
     assert "last_event_id" not in data.get("notifications", {})
+
+
+# ----------------------------------------------------------- worker 连续失败告警
+
+def _seed_task_event(conn, worker: str, outcome: str, project_id: str = "proj_001",
+                     task_type: str = "bootstrap") -> None:
+    record_event(
+        conn,
+        "task.finished",
+        project_id=project_id,
+        payload={"task_type": task_type, "worker": worker, "outcome": outcome},
+    )
+
+
+def test_find_failing_workers_triggers_on_streak(tmp_path) -> None:
+    db._db_path = None
+    db.configure(tmp_path / "cairn.db")
+    with db.get_conn() as conn:
+        _seed_project(conn)
+        for _ in range(3):
+            _seed_task_event(conn, "FHL", "failed")
+        found = stagnation.find_failing_workers(conn)
+    assert len(found) == 1
+    assert found[0]["worker"] == "FHL"
+    assert found[0]["outcomes"] == ["failed", "failed", "failed"]
+
+
+def test_find_failing_workers_broken_streak_is_silent(tmp_path) -> None:
+    db._db_path = None
+    db.configure(tmp_path / "cairn.db")
+    with db.get_conn() as conn:
+        _seed_project(conn)
+        _seed_task_event(conn, "FHL", "failed")
+        _seed_task_event(conn, "FHL", "failed")
+        _seed_task_event(conn, "FHL", "success")  # 断流
+        _seed_task_event(conn, "FHL", "failed")
+        assert stagnation.find_failing_workers(conn) == []
+        # cancelled 也算断流（人工介入信号）
+        _seed_task_event(conn, "FHL", "cancelled")
+        assert stagnation.find_failing_workers(conn) == []
+
+
+def test_find_failing_workers_dedup_until_success(tmp_path) -> None:
+    """同一故障期只告警一次：告警后再扫不重发；任务成功后恢复。"""
+    db._db_path = None
+    db.configure(tmp_path / "cairn.db")
+    with db.get_conn() as conn:
+        _seed_project(conn)
+        for _ in range(3):
+            _seed_task_event(conn, "FHL", "failed")
+        first = stagnation.find_failing_workers(conn)
+        assert len(first) == 1
+        record_event(conn, "worker.failing", project_id="proj_001", payload=first[0])
+        conn.commit()
+        # 继续失败 → 不重发
+        _seed_task_event(conn, "FHL", "failed")
+        assert stagnation.find_failing_workers(conn) == []
+        # 任务成功（人工修复）→ 解除，之后若再连续失败可再次告警
+        _seed_task_event(conn, "FHL", "success")
+        assert stagnation.find_failing_workers(conn) == []
+        for _ in range(3):
+            _seed_task_event(conn, "FHL", "failed")
+        assert len(stagnation.find_failing_workers(conn)) == 1
+
+
+def test_find_failing_workers_ignores_other_workers(tmp_path) -> None:
+    db._db_path = None
+    db.configure(tmp_path / "cairn.db")
+    with db.get_conn() as conn:
+        _seed_project(conn)
+        _seed_task_event(conn, "FHL", "failed")
+        _seed_task_event(conn, "FHL", "failed")
+        _seed_task_event(conn, "deepseek", "failed")  # 另一 worker 的失败不构成 FHL streak
+        assert stagnation.find_failing_workers(conn) == []
+
+
+def test_worker_failing_is_registered_for_notification(tmp_path) -> None:
+    db._db_path = None
+    db.configure(tmp_path / "cairn.db")
+    assert "worker.failing" in notify.NOTIFIED_KINDS
+    with db.get_conn() as conn:
+        message = notify.build_message(
+            "worker.failing",
+            "proj_001",
+            {"worker": "FHL", "streak": 3, "outcomes": ["failed", "failed", "failed"]},
+        )
+    assert message is not None
+    title, body = message
+    assert "Worker" in title
+    assert "FHL" in body and "failed" in body

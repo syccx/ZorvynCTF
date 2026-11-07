@@ -193,3 +193,80 @@ def _minutes_between(start: str | None, end: str) -> float | None:
     except ValueError:
         return None
     return max(0.0, (end_dt - start_dt).total_seconds() / 60)
+
+
+# ---------------------------------------------------------------------
+# Worker 连续失败告警（2026-11-07 鲲鹏杯 0.118 事故教训：codex CLI 升级删
+# 了 wire_api=chat → FHL 348 次 task failed 无限循环，UI 只表现「任务疯狂
+# 刷新但无新 fact」，靠人盯才发现。同一 worker 连续 N 次失败 = 需要人介入
+# 的系统性故障（配置坏/网关挂/key 失效），不是单次抖动。
+# ---------------------------------------------------------------------
+
+FAIL_STREAK_THRESHOLD = 3
+
+# 视为失败的任务终态。success/cancelled 断流：cancelled 是人手动停的信号，
+# 算介入，不该在之后还重复告警。
+_FAIL_OUTCOMES = frozenset({"failed", "unhealthy", "crashed", "rejected"})
+
+_SCAN_WINDOW = 200  # 倒序扫描的 task.finished 事件条数上限
+
+
+def find_failing_workers(conn: sqlite3.Connection) -> list[dict]:
+    """同一 worker 最近 N 次 task.finished 全为失败态 → 返回告警条目。
+
+    无状态查询（只看 events 表倒序窗口），重启不丢状态。去重：该 worker
+    最近一次非失败（success/cancelled）事件之后已发过 worker.failing 则
+    不重发——同一故障期只推一次，进展（人工修复后任务成功）自动解除。
+    """
+    import json
+
+    rows = conn.execute(
+        "SELECT id, project_id, payload FROM events WHERE kind = 'task.finished'"
+        " ORDER BY id DESC LIMIT ?",
+        (_SCAN_WINDOW,),
+    ).fetchall()
+    per_worker: dict[str, list[dict]] = {}
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"]) if row["payload"] else {}
+        except (ValueError, TypeError):
+            continue
+        worker = payload.get("worker")
+        if not worker:
+            continue
+        per_worker.setdefault(str(worker), []).append(
+            {
+                "event_id": row["id"],
+                "project_id": row["project_id"],
+                "outcome": payload.get("outcome"),
+                "task_type": payload.get("task_type"),
+            }
+        )
+    failing: list[dict] = []
+    for worker, items in per_worker.items():
+        if len(items) < FAIL_STREAK_THRESHOLD:
+            continue
+        recent = items[:FAIL_STREAK_THRESHOLD]
+        if any(item["outcome"] not in _FAIL_OUTCOMES for item in recent):
+            continue  # 最近 N 次里有成功/取消 → 未达连续失败
+        # 去重：最后一次非失败事件之后是否已告警过
+        last_ok_id = next(
+            (item["event_id"] for item in items if item["outcome"] not in _FAIL_OUTCOMES),
+            0,
+        )
+        alerted = conn.execute(
+            "SELECT 1 FROM events WHERE kind = 'worker.failing'"
+            " AND payload LIKE ? AND id > ? LIMIT 1",
+            (f'%"{worker}"%', last_ok_id),
+        ).fetchone()
+        if alerted:
+            continue
+        failing.append(
+            {
+                "worker": worker,
+                "streak": FAIL_STREAK_THRESHOLD,
+                "outcomes": [item["outcome"] for item in reversed(recent)],
+                "project_id": recent[0]["project_id"],
+            }
+        )
+    return failing

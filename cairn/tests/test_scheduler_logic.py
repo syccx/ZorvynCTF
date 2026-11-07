@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from types import SimpleNamespace
 
 from cairn.dispatcher.models import ReasonCheckpoint, RunningTask
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -414,3 +415,48 @@ def test_cleanup_request_first_tick_fast_forwards_cursor() -> None:
 
     assert loop._cleanup_request_cursor == 42
     assert containers.removed == []
+
+
+def test_reap_futures_backs_off_on_failure_streak() -> None:
+    """同一 worker 连续 FAIL_STREAK_BACKOFF_AFTER 次 failed/crashed → unhealthy 隔离。
+
+    0.118 事故（2026-11-07）教训：failed 没有天然退避，348 次无限连烧。
+    success/cancelled 重置计数；crashed 同样计入。
+    """
+    from cairn.dispatcher.scheduler import loop as loop_mod
+
+    loop = _loop()
+    loop._failure_streaks = {}
+    loop.futures = {}
+    reported: list[tuple[str, str | None, dict]] = []
+    loop.server_url = "http://x"
+    loop.client = SimpleNamespace(post_event=lambda kind, payload, project_id=None: reported.append((kind, project_id, payload)) or SimpleNamespace(ok=True))
+
+    def _run_one(outcome: str) -> None:
+        fut = Future()
+        fut.set_result(outcome)
+        task = RunningTask("proj_001", "bootstrap", "FHL", TaskCancellation())
+        loop.futures = {fut: task}
+        loop._reap_futures()
+
+    for i in range(loop_mod.FAIL_STREAK_BACKOFF_AFTER):
+        _run_one("failed")
+    assert loop._failure_streaks["FHL"] == loop_mod.FAIL_STREAK_BACKOFF_AFTER
+    until = loop.worker_unhealthy_until.get("FHL", 0)
+    import time as _time
+
+    assert until > _time.time() + loop_mod.FAIL_STREAK_BACKOFF_SECONDS - 60
+
+    # 成功 → 计数清零且解除隔离
+    _run_one("success")
+    assert "FHL" not in loop._failure_streaks
+    assert "FHL" not in loop.worker_unhealthy_until
+
+    # crashed 也计入：3 次 crashed + 2 次 failed = 5 次触发
+    _run_one("crashed")
+    _run_one("crashed")
+    _run_one("crashed")
+    _run_one("failed")
+    assert "FHL" not in loop.worker_unhealthy_until  # 才 4 次
+    _run_one("failed")
+    assert loop.worker_unhealthy_until.get("FHL", 0) > _time.time()

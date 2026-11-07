@@ -34,6 +34,12 @@ UNHEALTHY_RETRY_AFTER_SECONDS = 300
 # instead of exiting — the run loop stays alive and recovers on its own.
 STARTUP_HEALTHCHECK_RETRY_INTERVAL = 120.0
 REJECTED_RETRY_AFTER_SECONDS = 5
+# 连续 failed 退避：failed（任务级失败，非 unhealthy/rejected）没有天然退避，
+# 0.118 事故（2026-11-07）曾 348 次无限连烧 token。同一 worker 连续这么多次
+# failed/crashed → 挂上 unhealthy 隔离（复用现有机制），给系统性故障一个
+# 自愈窗口，也压住烧钱速度。
+FAIL_STREAK_BACKOFF_AFTER = 5
+FAIL_STREAK_BACKOFF_SECONDS = 600
 BOOTSTRAP_INTENT_DESCRIPTION = "bootstrap"
 BOOTSTRAP_INTENT_CREATOR = "dispatcher.bootstrap"
 
@@ -100,6 +106,7 @@ class DispatcherLoop:
         self.runtime_project_ids: set[str] = set()
         self.worker_unhealthy_until: dict[str, float] = {}
         self.worker_rejected_until: dict[tuple[str, str, str], float] = {}
+        self._failure_streaks: dict[str, int] = {}
         self._log_state: dict[str, tuple[int, str, tuple[object, ...]]] = {}
         self._cleanup_pending: set[str] = set()
         self._inactive_cleanup_done: dict[str, str] = {}
@@ -840,6 +847,25 @@ class DispatcherLoop:
                         outcome,
                     )
                 self._clear_project_log_state(task.project_id)
+                # 连续 failed 退避（failed/crashed 没有天然隔离窗口，见常量注释）。
+                # getattr 兜底：测试等路径可能绕过 __init__ 构造 loop。
+                if not hasattr(self, "_failure_streaks"):
+                    self._failure_streaks = {}
+                if outcome in ("failed", "crashed"):
+                    streak = self._failure_streaks.get(task.worker_name, 0) + 1
+                    self._failure_streaks[task.worker_name] = streak
+                    if streak == FAIL_STREAK_BACKOFF_AFTER:
+                        self.worker_unhealthy_until[task.worker_name] = (
+                            time.time() + FAIL_STREAK_BACKOFF_SECONDS
+                        )
+                        LOG.error(
+                            "worker failing streak worker=%s streak=%d backoff=%.0fs",
+                            task.worker_name,
+                            streak,
+                            FAIL_STREAK_BACKOFF_SECONDS,
+                        )
+                else:
+                    self._failure_streaks.pop(task.worker_name, None)
                 if outcome == "unhealthy":
                     retry_after_seconds = UNHEALTHY_RETRY_AFTER_SECONDS
                     self.worker_unhealthy_until[task.worker_name] = time.time() + retry_after_seconds
@@ -848,7 +874,9 @@ class DispatcherLoop:
                         task.worker_name,
                         retry_after_seconds,
                     )
-                else:
+                elif outcome not in ("failed", "crashed"):
+                    # failed/crashed 时上面可能刚写入连续失败退避，不能 pop；
+                    # 其余结果（success/cancelled/rejected）解除隔离。
                     self.worker_unhealthy_until.pop(task.worker_name, None)
                 rejection_key = (task.project_id, task.task_type, task.worker_name)
                 if outcome == "rejected":
