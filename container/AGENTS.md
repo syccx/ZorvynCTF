@@ -18,6 +18,11 @@
 ## chisel
 chisel 二进制程序在 /usr/share/chisel-common-binaries 下面
 
+## 条码/编码与固件工具
+* 条码/编码类题目已预装：zint（含 JAB Code 彩色条码支持，生成/重编码）、qrencode、zbarimg（解码黑白条码）、zsteg、binwalk、foremost
+* JAB Code 官方参考库在 /home/kali/tools/jabcode（C 实现，含 testdata 样图，可比对颜色集确认版本）
+* cmake/build-essential 已预装，可直接编译 C/C++ 工具与 exp，不需要现装编译链
+
 # 反弹Shell，数据外带 OOB，多层网络，XSS 数据外发
 * **重要**： 你当前的对外 IP 是 **未填写**
 * 你在当前容器里监听的端口，都可以通过 **未填写** IP 进行访问。 任何反弹 Shell，数据外带，XSS接收平台，SSRF绕过需要搭建的WEB平台，XXE外部实体需要搭建的Web平台，恶意web服务等的操作都使用该 IP

@@ -138,6 +138,11 @@ def upload_attachment(challenge_id: str, file: UploadFile):
             challenge_id=challenge_id,
             payload={"filename": filename, "size": size, "attachment_id": attachment_id},
         )
+    # 大附件（≥100MB）后台预跑 binwalk 签名扫描，结果以 system hint 进黑板。
+    # 线程内自己开连接，绝不阻塞/拖挂上传请求（见 attachment_probe 模块注释）。
+    from cairn.server import attachment_probe
+
+    attachment_probe.schedule_probe(project_id, target, size, _inject_system_hint)
     return {
         "id": attachment_id,
         "challenge_id": challenge_id,
@@ -147,6 +152,23 @@ def upload_attachment(challenge_id: str, file: UploadFile):
         "sha256": sha256.hexdigest(),
         "created_at": now,
     }
+
+
+def _inject_system_hint(project_id: str, content: str) -> None:
+    """attachment_probe 的 hint 通道：写 hints 表 + hint.created 事件。"""
+    from cairn.server.services import next_hint_id
+
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
+            (next_hint_id(conn, project_id), project_id, content, utcnow()),
+        )
+        record_event(
+            conn,
+            "hint.created",
+            project_id=project_id,
+            payload={"creator": "system", "source": "attachment_probe"},
+        )
 
 
 def project_dir_ok(project_id: str | None) -> bool:

@@ -19,6 +19,26 @@ RUN sudo apt update && \
     sudo npm install -g @playwright/cli@latest && \
     cd /tmp && playwright-cli install
 
+# ---- 条码/编码/固件工具链（2026-11-07 鲲鹏杯「奇怪的字母」教训：agent 推理
+# 全对却卡在现装 zint——apt 无包、源码编译无 cmake，12 分钟烧在装环境上）----
+RUN sudo apt update && \
+    sudo apt install -y cmake build-essential libpng-dev binwalk foremost \
+                        zbar-tools qrencode && \
+    sudo apt clean && \
+    sudo rm -rf /var/lib/apt/lists/*
+
+# zint（含 JAB Code 彩色条码支持）不在 Debian/Kali 仓库，源码编译
+RUN cd /tmp && \
+    wget -q "https://github.com/zint/zint/releases/download/2.13.0/zint-2.13.0-src.tar.gz" -O zint.tar.gz && \
+    tar -xzf zint.tar.gz && cd zint-2.13.0 && mkdir build && cd build && \
+    cmake .. -DCMAKE_BUILD_TYPE=Release && make -j"$(nproc)" && \
+    sudo make install && sudo ldconfig && \
+    cd /tmp && rm -rf zint* && \
+    sudo gem install zsteg
+
+# JAB Code 官方参考库（含 testdata 样图），AGENTS.md 里指了路径
+RUN git clone --depth=1 https://github.com/jabcode/jabcode /home/kali/tools/jabcode
+
 RUN cd /tmp && \
     wget -q "https://github.com/projectdiscovery/katana/releases/download/v1.5.0/katana_1.5.0_linux_amd64.zip" -O katana.zip && \
     wget -q "https://github.com/projectdiscovery/nuclei/releases/download/v3.7.1/nuclei_3.7.1_linux_amd64.zip" -O nuclei.zip && \

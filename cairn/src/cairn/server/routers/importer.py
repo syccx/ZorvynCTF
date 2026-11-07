@@ -13,6 +13,7 @@ from cairn.server.db import get_conn
 from cairn.server.models import ChallengeCategory, ImportFromPlatformRequest
 from cairn.server.routers.attachments import (
     MAX_ATTACHMENT_BYTES,
+    _inject_system_hint,
     _mount_hint_text,
     sanitize_filename,
 )
@@ -236,6 +237,15 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
                 conn.execute(
                     "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
                     (next_hint_id(conn, project_id), project_id, _mount_hint_text(filename, project_id), now),
+                )
+        # 大附件后台预跑 binwalk（daemon 线程，不阻塞导入响应）
+        from cairn.server import attachment_probe
+
+        for filename in stored:
+            path = db.attachments_dir_for(project_id) / filename
+            if path.is_file():
+                attachment_probe.schedule_probe(
+                    project_id, path, path.stat().st_size, _inject_system_hint
                 )
         imported.append({"title": draft["title"], "attachments": stored})
         if project_id:
