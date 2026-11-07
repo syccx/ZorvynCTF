@@ -697,7 +697,7 @@ export interface TechniqueCard {
   points: string;
   source_challenge_id: string | null;
   source_title: string;
-  origin: "llm" | "manual";
+  origin: "llm" | "manual" | "kb_import";
   times_used: number;
   created_at: string;
 }
@@ -722,3 +722,54 @@ export const updateTechniqueCard = (id: string, body: TechniqueCardUpsert) =>
 
 export const deleteTechniqueCard = (id: string) =>
   request<void>(`/techniques/${id}`, { method: "DELETE" });
+
+// ---------------------------------------------------------------- 知识库桥（Des-CTF-Knowledge）
+
+export interface KbHit {
+  kind: "section" | "wp" | "trap";
+  file: string;
+  source: string;
+  section?: string;
+  score: number;
+  snippet: string;
+  // wp 命中独有
+  contest?: string;
+  year?: number;
+  one_liner?: string;
+}
+
+export interface KbSearchResult {
+  query: string;
+  scope?: "all" | "sections";
+  domain_guess: string | null;
+  results: KbHit[];
+  error: string | null;
+}
+
+export interface KbHintResult extends KbSearchResult {
+  kb_hint_available: boolean;
+  block: string;
+  reason?: string;
+}
+
+export interface KbPayloadResult {
+  vuln: string;
+  found: boolean;
+  title?: string;
+  source?: string;
+  content?: string;
+  available?: string[];
+  error?: string;
+}
+
+export const kbSearch = (q: string, category?: string, limit = 8) => {
+  const params = new URLSearchParams({ q, limit: String(limit) });
+  if (category) params.set("category", category);
+  return request<KbSearchResult>(`/kb/search?${params.toString()}`);
+};
+
+export const kbHint = (q: string) =>
+  request<KbHintResult>(`/kb/hint?q=${encodeURIComponent(q)}`);
+
+export const kbPayload = (vuln: string) =>
+  request<KbPayloadResult>(`/kb/payload?vuln=${encodeURIComponent(vuln)}`);

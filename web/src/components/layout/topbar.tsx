@@ -11,6 +11,7 @@ import { useLang, type DictKey } from "@/lib/i18n";
 const CRUMB_LABELS: Record<string, DictKey> = {
   dashboard: "nav.dashboard",
   challenges: "nav.challenges",
+  knowledge: "nav.knowledge",
   workers: "nav.workers",
   settings: "nav.settings",
 };

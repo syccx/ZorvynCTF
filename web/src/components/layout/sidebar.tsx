@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Cpu, LayoutDashboard, Settings, Target, TerminalSquare } from "lucide-react";
+import { BookOpen, Cpu, LayoutDashboard, Settings, Target, TerminalSquare } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useLang, type DictKey } from "@/lib/i18n";
 
@@ -15,6 +15,7 @@ const NAV_GROUPS: {
     items: [
       { href: "/dashboard", labelKey: "nav.dashboard", icon: LayoutDashboard },
       { href: "/challenges", labelKey: "nav.challenges", icon: Target },
+      { href: "/knowledge", labelKey: "nav.knowledge", icon: BookOpen },
     ],
   },
   {
@@ -38,7 +39,7 @@ export function Sidebar() {
         </div>
         <div className="leading-tight">
           <div className="font-mono text-sm font-bold tracking-wider">
-            CAIRN<span className="text-primary">//</span>CTF
+            CAIRN<span className="text-primary">{"//"}</span>CTF
           </div>
           <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
             {t("shell.subtitle")}
