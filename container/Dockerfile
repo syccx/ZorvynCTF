@@ -21,8 +21,9 @@ RUN sudo apt update && \
 
 # ---- 条码/编码/固件工具链（2026-11-07 鲲鹏杯「奇怪的字母」教训：agent 推理
 # 全对却卡在现装 zint——apt 无包、源码编译无 cmake，12 分钟烧在装环境上）----
+# 注：foremost 已从 kali-rolling 源移除（binwalk -e 可替代其恢复功能）
 RUN sudo apt update && \
-    sudo apt install -y cmake build-essential libpng-dev binwalk foremost \
+    sudo apt install -y cmake build-essential libpng-dev binwalk \
                         zbar-tools qrencode && \
     sudo apt clean && \
     sudo rm -rf /var/lib/apt/lists/*
