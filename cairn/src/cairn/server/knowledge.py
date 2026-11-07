@@ -30,6 +30,10 @@ MAX_INJECTED_CARDS = 3
 # 注入候选池：放宽到每批注入量的 3 倍，rotate_cards_for_injection 池内轮转，
 # 避免 Top3 自我强化把新卡永久挡在注入集合之外。
 TOP_POOL = MAX_INJECTED_CARDS * 3
+# 新卡保障位：TOP_POOL 里预留给 0 次新卡的名额。每次池构建时重算——
+# 新卡被注入涨了 used 就自然让位回主体排序，不占名额（2026-11-07 鲲鹏杯
+# 实测：misc 池 22 张时新卡排第 10 位池外锁死，主体排序永远轮不到 0 次卡）。
+FRESH_SLOTS = 2
 
 # 提炼调用走 writeup 的 LLM 通道，超时给得保守（WP 都等得起，这个更短）。
 DISTILL_TIMEOUT: tuple[float, float] = (10, 180)
@@ -258,16 +262,32 @@ def _store_cards(
 
 
 def cards_for_category(conn: sqlite3.Connection, category: str | None) -> list[dict[str, Any]]:
-    """注入用：该分类的技法卡，最多 MAX_INJECTED_CARDS 张。
+    """注入用候选池：该分类的技法卡，最多 TOP_POOL 张。
 
-    排序：被用得多者优先（实战验证过的打法），同分取新卡。
-    候选池放宽到 TOP_POOL（MAX_INJECTED_CARDS 的 3 倍），配合
-    rotate_cards_for_injection 在池内轮转——否则 Top3 自我强化
-    （mark_used 恰好给注入的那 3 张 +1），一旦 3 张卡计数领先，
-    新卡（含人工建的）永远排不进注入集合，知识库对新卡失效。
+    池构成 = 主体（times_used 降序）+ 新卡保障位（times_used == 0 按创建
+    时间倒序补齐到池沿）。只留主体会自我强化：mark_used 只给「被注入的
+    卡」+1，而池按 used 排序——0 次的新卡（含刚导入的 KB 卡、刚蒸馏的
+    实战卡）永远进不了池，永远拿不到曝光，知识库对新卡失效。鲲鹏杯实测
+    （2026-11-07）：misc 池 22 张、tc001-003 used=5 卡在池沿，新卡排第
+    10 位池外锁死。保障位保证每张新卡至少有机会被注入几次，被用起来
+    自然挤进主体；被跳过则维持 0 次但占位轮换，不会永久埋没。
     """
     if not category:
         return []
+    # 新卡保障位：从池沿预留 FRESH_SLOTS 张给 0 次新卡（按 created_at 倒
+    # 序取最新的），主体用 TOP_POOL - FRESH_SLOTS 张。不能做成「主体取满
+    # 后补空位」——主体恰好占满池沿时补位逻辑永远不触发，等于没修。
+    fresh_rows = conn.execute(
+        """
+        SELECT id, title, points, source_title, times_used
+        FROM technique_cards
+        WHERE category = ? AND times_used = 0
+        ORDER BY created_at DESC
+        LIMIT ?
+        """,
+        (category, FRESH_SLOTS),
+    ).fetchall()
+    fresh_ids = {row["id"] for row in fresh_rows}
     rows = conn.execute(
         """
         SELECT id, title, points, source_title, times_used
@@ -278,7 +298,14 @@ def cards_for_category(conn: sqlite3.Connection, category: str | None) -> list[d
         """,
         (category, TOP_POOL),
     ).fetchall()
-    return [dict(row) for row in rows]
+    pool = [dict(row) for row in fresh_rows]
+    for row in rows:
+        if len(pool) >= TOP_POOL:
+            break
+        if row["id"] in fresh_ids:
+            continue
+        pool.append(dict(row))
+    return pool
 
 
 def render_cards_block(cards: list[dict[str, Any]]) -> str:

@@ -203,6 +203,65 @@ def test_rotate_cards_for_injection_round_robin(client: TestClient) -> None:
     assert [c["title"] for c in small] == ["card-0", "card-1"]
 
 
+def test_cards_for_category_includes_fresh_zero_used_cards(client: TestClient) -> None:
+    """新卡保障位：used>0 的老卡占满 TOP_POOL 时，0 次新卡仍能进池。
+
+    鲲鹏杯实测（2026-11-07）：misc 池 22 张，tc001-003 used=5 卡在池沿，
+    新导入的 JAB 条码卡 used=0 排第 10 位池外锁死——mark_used 只给被注入
+    的卡 +1，0 次卡永远进不了池 = 新卡永远没有曝光。主体没占满池时补
+    0 次新卡（按 created_at 倒序），保证每张新卡至少有机会被注入。
+    """
+    with db.get_conn() as conn:
+        # 造 TOP_POOL(9) 张 used>0 的老卡，把主体挤满
+        for i in range(9):
+            conn.execute(
+                "INSERT INTO technique_cards (id, category, title, points, times_used, created_at)"
+                " VALUES (?, 'web', ?, 'p', 3, ?)",
+                (f"tc{i:03d}", f"old-{i}", f"2026-01-0{min(i + 1, 9)}T00:00:00Z"),
+            )
+        # 两张 0 次新卡（created_at 更晚）
+        conn.execute(
+            "INSERT INTO technique_cards (id, category, title, points, times_used, created_at)"
+            " VALUES ('tf001', 'web', 'fresh-a', 'p', 0, '2026-02-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO technique_cards (id, category, title, points, times_used, created_at)"
+            " VALUES ('tf002', 'web', 'fresh-b', 'p', 0, '2026-02-02T00:00:00Z')"
+        )
+        conn.commit()
+    with db.get_conn() as conn:
+        pool = knowledge.cards_for_category(conn, "web")
+    titles = [card["title"] for card in pool]
+    assert len(pool) == knowledge.TOP_POOL
+    assert "fresh-a" in titles and "fresh-b" in titles
+    # FRESH_SLOTS=2 张新卡占预留位（最新的在前），主体老卡让出 2 个池位
+    assert titles[:2] == ["fresh-b", "fresh-a"]
+    # 主体按 used DESC, created_at DESC 取最新 7 张（old-8..old-2）
+    assert set(titles[2:]) == {f"old-{i}" for i in range(2, 9)}
+    # 老卡按 used 降序补满池沿，没有被挤掉的 7 张之外的老卡
+    assert all(card["times_used"] == 3 for card in pool[2:])
+    # 0 次新卡多于 FRESH_SLOTS 时只取最新的两张
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO technique_cards (id, category, title, points, times_used, created_at)"
+            " VALUES ('tf003', 'web', 'fresh-c', 'p', 0, '2026-02-03T00:00:00Z')"
+        )
+        conn.commit()
+        pool2 = knowledge.cards_for_category(conn, "web")
+    titles2 = [card["title"] for card in pool2]
+    assert len(pool2) == knowledge.TOP_POOL
+    assert titles2[:2] == ["fresh-c", "fresh-b"]  # 最新两张占位
+    assert "fresh-a" not in titles2  # 最老的 0 次卡让位
+    # 新卡被注入后涨了 used → 脱离 0 次组，让位回主体排序
+    with db.get_conn() as conn:
+        conn.execute("UPDATE technique_cards SET times_used = 4 WHERE id = 'tf002'")
+        conn.commit()
+        pool3 = knowledge.cards_for_category(conn, "web")
+    titles3 = [card["title"] for card in pool3]
+    assert "fresh-b" in titles3  # used=4 已进主体（老卡 used=3）
+    assert titles3[:1] == ["fresh-c"]  # 剩余 0 次新卡继续占保障位
+
+
 def test_mark_used_only_counts_injected_cards(client: TestClient) -> None:
     """显式 card_ids 时只对实际注入的卡计数，池内其他卡不动。"""
     with db.get_conn() as conn:
