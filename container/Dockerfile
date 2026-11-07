@@ -28,9 +28,10 @@ RUN sudo apt update && \
     sudo rm -rf /var/lib/apt/lists/*
 
 # zint（含 JAB Code 彩色条码支持）不在 Debian/Kali 仓库，源码编译
+# （GitHub 无 release 资产，用 tag 源码包）
 RUN cd /tmp && \
-    wget -q "https://github.com/zint/zint/releases/download/2.13.0/zint-2.13.0-src.tar.gz" -O zint.tar.gz && \
-    tar -xzf zint.tar.gz && cd zint-2.13.0 && mkdir build && cd build && \
+    wget -q "https://github.com/zint/zint/archive/refs/tags/2.16.0.tar.gz" -O zint.tar.gz && \
+    tar -xzf zint.tar.gz && cd zint-2.16.0 && mkdir build && cd build && \
     cmake .. -DCMAKE_BUILD_TYPE=Release && make -j"$(nproc)" && \
     sudo make install && sudo ldconfig && \
     cd /tmp && rm -rf zint* && \
