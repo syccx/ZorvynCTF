@@ -25,6 +25,9 @@ class Intent(BaseModel):
     last_heartbeat_at: str | None = None
     created_at: str
     concluded_at: str | None = None
+    # 最近一次 task.dispatched 的时间（前端过程轨用它与 concluded_at 切时间窗
+    # 过滤 task.output；未派发为 None）。从 events 表反查，见 intent_to_model。
+    dispatched_at: str | None = None
 
     model_config = {"populate_by_name": True}
 

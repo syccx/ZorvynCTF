@@ -207,6 +207,13 @@ def intent_to_model(conn: sqlite3.Connection, row: sqlite3.Row, project_id: str)
         "SELECT fact_id FROM intent_sources WHERE intent_id = ? AND project_id = ? ORDER BY rowid",
         (row["id"], project_id),
     ).fetchall()
+    # 最近一次 task.dispatched（payload 里 intent_id 匹配）——过程轨的时间窗起点。
+    # 没有 dispatch（如 reason 规划出的待认领 intent）为 None。
+    dispatched = conn.execute(
+        "SELECT created_at FROM events WHERE project_id = ? AND kind = 'task.dispatched'"
+        " AND payload LIKE ? ORDER BY id DESC LIMIT 1",
+        (project_id, f'%"{row["id"]}"%'),
+    ).fetchone()
     return Intent(
         id=row["id"],
         **{"from": [s["fact_id"] for s in sources]},
@@ -217,6 +224,7 @@ def intent_to_model(conn: sqlite3.Connection, row: sqlite3.Row, project_id: str)
         last_heartbeat_at=row["last_heartbeat_at"],
         created_at=row["created_at"],
         concluded_at=row["concluded_at"],
+        dispatched_at=dispatched["created_at"] if dispatched is not None else None,
     )
 
 

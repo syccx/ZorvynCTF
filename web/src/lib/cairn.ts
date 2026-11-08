@@ -146,6 +146,8 @@ export interface CairnIntent {
   last_heartbeat_at: string | null;
   created_at: string;
   concluded_at: string | null;
+  /** 最近一次 task.dispatched 的时间（过程轨时间窗起点；未派发为 null）。 */
+  dispatched_at: string | null;
 }
 
 export interface CairnHint {

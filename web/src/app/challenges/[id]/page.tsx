@@ -80,6 +80,7 @@ import { clockOf, eventDot, eventLabelKey, eventSummary } from "@/lib/events";
 import { useLang } from "@/lib/i18n";
 import { useEventStream } from "@/lib/use-event-stream";
 import type { SelectedEntity } from "@/components/challenges/attack-graph";
+import { IntentProcessTrail } from "@/components/challenges/intent-process-trail";
 
 // react-flow + dagre 只有攻击图 tab 需要，懒加载削减详情页首屏体积。
 const AttackGraph = dynamic(
@@ -1181,6 +1182,22 @@ export default function ChallengeDetailPage() {
                     {selected.data.concluded_at && (
                       <div>concluded: {clockOf(selected.data.concluded_at)}</div>
                     )}
+                  </div>
+                )}
+                {selected.kind === "intent" && projectId && (
+                  <div className="space-y-2">
+                    <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                      {t("cd.drawer.process")}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground/80">
+                      {t("cd.drawer.processDesc")}
+                    </p>
+                    <IntentProcessTrail
+                      projectId={projectId}
+                      intentId={selected.data.id}
+                      windowStart={selected.data.dispatched_at ?? null}
+                      windowEnd={selected.data.concluded_at ?? null}
+                    />
                   </div>
                 )}
               </div>

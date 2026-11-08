@@ -25,6 +25,9 @@ Normal return example:
 - Do not output `complete` in this phase. Even if Goal is not achieved or you want to explain status, put that information into `fact.description` only.
 - `fact.description` must be an already confirmed objective factual conclusion. Do not output plans, guesses, or explanatory filler.
 - Do not put long data blobs in `fact.description`. Long data should be placed in a file and referenced from `description` instead.
+- After the conclusion line, append a short "依据" (evidence) trail: 1–3 lines, each one step that was actually performed and directly confirmed this conclusion (a decisive command with its key output value, a decisive observation, a decoded structure). Format:
+  - 依据: <one-line step> → <confirmed result>
+  Keep each line short. These lines must already be confirmed before this conclude prompt — no guesses. If this bootstrap was concluded with essentially no intermediate steps, omit the trail.
 
 # Context
 ## Origin

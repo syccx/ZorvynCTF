@@ -347,6 +347,13 @@ const DICT = {
   "cd.drawer.unconcluded": ["（未结论）", "(unconcluded)"],
   "cd.drawer.running": ["（执行中）", "(running)"],
   "cd.drawer.unclaimed": ["（待认领）", "(unclaimed)"],
+  "cd.drawer.process": ["过程轨", "Process trail"],
+  "cd.drawer.processDesc": [
+    "该意图执行期间 agent 的思考与命令（按时间）",
+    "Agent's thinking and commands during this intent (chronological)",
+  ],
+  "cd.drawer.processEmpty": ["暂无过程记录", "No process records"],
+  "cd.drawer.processMore": ["还有 {n} 条更早的过程，到「实时过程」里看全量", "{n} earlier records — see the live process view"],
 
   // ---- attack graph ----
   "cd.filter.all": ["全部", "All"],

@@ -24,6 +24,9 @@ Normal return example:
 - This JSON summary is your final output for this phase. After outputting it, stop.
 - `description` must be an already confirmed objective factual conclusion. Do not output plans, guesses, or explanatory filler. Do not put long data blobs in `description`; long data should be placed in a file and referenced from `description` instead.
 - `description` should contain only the latest incremental facts discovered. Do not repeat information already present in the graph snapshot, and do not include redundant details that do not help advance Goal.
+- After the conclusion line, append a short "依据" (evidence) trail: 1–3 lines, each one step that was actually performed and directly confirmed this conclusion (a decisive command with its key output value, a decisive observation, a decoded structure). Format:
+  - 依据: <one-line step> → <confirmed result>
+  Keep each line short. These lines must already be confirmed before this conclude prompt — no guesses. If this intent was concluded with essentially no intermediate steps (a trivial read), omit the trail.
 
 # Context
 ## Graph
