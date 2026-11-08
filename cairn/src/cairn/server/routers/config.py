@@ -67,6 +67,42 @@ def _resolve_env_update(incoming: dict[str, str], existing: dict[str, str]) -> d
     return resolved
 
 
+# Container-side base URLs that a host-side caller (server writeup/QA/distill,
+# dispatcher healthcheck) cannot loop back through — Docker Desktop resolves
+# host.docker.internal from the host to a NAT gateway that 502s, and localhost
+# inside a host-network container is the container itself.
+_CONTAINER_ONLY_HOSTS = ("host.docker.internal", "localhost", "0.0.0.0")
+
+# Which LOCAL alias each base-url env key derives: *_LOCAL_BASE_URL mirrors the
+# adapter/writeup convention (container keeps BASE_URL, host side uses LOCAL).
+_LOCAL_ALIAS_KEYS = {
+    "CODEX_BASE_URL": "CODEX_LOCAL_BASE_URL",
+    "ANTHROPIC_BASE_URL": "ANTHROPIC_LOCAL_BASE_URL",
+    "PI_BASE_URL": "PI_LOCAL_BASE_URL",
+}
+
+
+def _ensure_local_base_url(env: dict[str, str]) -> dict[str, str]:
+    """Derive *_LOCAL_BASE_URL for container-only base URLs when absent.
+
+    A worker whose BASE_URL points at the host via host.docker.internal (or
+    localhost) is unreachable the same way from host-side processes. Health
+    checks and writeup/QA calls already prefer the LOCAL alias; keeping it in
+    sync here means the UI never has to remember the dual-address rule.
+    Explicit user-provided LOCAL values always win (never overwritten).
+    """
+    env = dict(env)
+    for base_key, local_key in _LOCAL_ALIAS_KEYS.items():
+        base_url = env.get(base_key, "").strip()
+        if not base_url or env.get(local_key, "").strip():
+            continue
+        for host in _CONTAINER_ONLY_HOSTS:
+            if f"://{host}" in base_url:
+                env[local_key] = base_url.replace(f"://{host}", "://127.0.0.1", 1)
+                break
+    return env
+
+
 def _get_config_row(conn: sqlite3.Connection) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM app_config WHERE id = 1").fetchone()
     assert row is not None, "app_config row is seeded at configure() time"
@@ -253,6 +289,7 @@ def create_worker(body: WorkerUpsertRequest):
             raise HTTPException(409, f"Worker name already exists: {name}")
         worker_id = next_worker_id(conn)
         now = utcnow()
+        stored_env = _ensure_local_base_url(body.env)
         conn.execute(
             """
             INSERT INTO worker_configs (id, name, type, task_types, categories, max_running, priority, env, enabled, created_at, updated_at)
@@ -266,7 +303,7 @@ def create_worker(body: WorkerUpsertRequest):
                 json.dumps(body.categories, ensure_ascii=False),
                 body.max_running,
                 body.priority,
-                json.dumps(body.env, ensure_ascii=False),
+                json.dumps(stored_env, ensure_ascii=False),
                 int(body.enabled),
                 now,
                 now,
@@ -293,7 +330,7 @@ def update_worker(worker_id: str, body: WorkerUpsertRequest):
         ).fetchone()
         if clash is not None:
             raise HTTPException(409, f"Worker name already exists: {name}")
-        merged_env = _resolve_env_update(body.env, json.loads(row["env"]))
+        merged_env = _ensure_local_base_url(_resolve_env_update(body.env, json.loads(row["env"])))
         conn.execute(
             """
             UPDATE worker_configs

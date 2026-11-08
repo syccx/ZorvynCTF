@@ -20,7 +20,10 @@ class PiDriver(WorkerDriver):
 
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
         env = worker.env
-        base = env["PI_BASE_URL"].rstrip("/")
+        # PI_LOCAL_BASE_URL: host-reachable alias for host-side healthchecks when
+        # PI_BASE_URL targets the container network — same pattern as the codex /
+        # claudecode adapters (CODEX_LOCAL_BASE_URL / ANTHROPIC_LOCAL_BASE_URL).
+        base = (env.get("PI_LOCAL_BASE_URL") or env["PI_BASE_URL"]).rstrip("/")
         model = env["PI_MODEL"]
         api = env["PI_PROVIDER_API"]
         proxies = proxies_from_env(env)
