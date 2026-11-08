@@ -47,6 +47,29 @@ const TYPE_BADGE: Record<string, DictKey> = {
 const BACKFILL_LIMIT = 80;
 const MAX_LINES = 600;
 
+// 面板尺寸（用户可拖右下角自由调整），按项目记忆在 localStorage。
+const SIZE_KEY = "cairn.liveProcess.size";
+
+function loadSavedSize(): { w: number; h: number } | null {
+  try {
+    const raw = localStorage.getItem(SIZE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { w?: number; h?: number };
+    if (typeof parsed.w !== "number" || typeof parsed.h !== "number") return null;
+    return { w: parsed.w, h: parsed.h };
+  } catch {
+    return null;
+  }
+}
+
+function saveSize(size: { w: number; h: number }) {
+  try {
+    localStorage.setItem(SIZE_KEY, JSON.stringify(size));
+  } catch {
+    // localStorage 不可用（隐私窗口等）就不记，本次会话内仍然有效。
+  }
+}
+
 function toLine(event: CairnEvent): OutputLine | null {
   if (event.kind !== "task.output") return null;
   return {
@@ -66,11 +89,68 @@ function toLines(events: CairnEvent[]): OutputLine[] {
 /** 终端风实时日志：SSE 推送 task.output 事件流，展示 Claude 攻题的思考与工具调用。 */
 export function LiveProcessSheet({ projectId, title, open, onOpenChange }: LiveProcessSheetProps) {
   const { t } = useLang();
+  // 拖拽调宽高：状态挂 Dialog 层（尺寸跨项目共享），双击角标恢复默认。
+  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+  const resizeRef = useRef<{ startX: number; startY: number; startW: number; startH: number } | null>(null);
+
+  useEffect(() => {
+    if (open) setSize(loadSavedSize());
+  }, [open]);
+
+  const onResizeStart = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const base = size ?? { w: window.innerWidth * 0.9, h: window.innerHeight * 0.82 };
+    resizeRef.current = { startX: e.clientX, startY: e.clientY, startW: base.w, startH: base.h };
+    setSize(base);
+
+    const onMove = (ev: MouseEvent) => {
+      const start = resizeRef.current;
+      if (!start) return;
+      const w = Math.min(Math.max(start.startW + (ev.clientX - start.startX), 420), window.innerWidth - 32);
+      const h = Math.min(Math.max(start.startH + (ev.clientY - start.startY), 240), window.innerHeight - 48);
+      setSize({ w, h });
+    };
+    const onUp = () => {
+      resizeRef.current = null;
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      setSize((current) => {
+        if (current) saveSize(current);
+        return current;
+      });
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  };
+
+  const resetSize = () => {
+    setSize(null);
+    saveSize({ w: Math.round(window.innerWidth * 0.9), h: Math.round(window.innerHeight * 0.82) });
+  };
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {projectId && (
-        <DialogContent className="max-w-[min(90vw,64rem)] gap-0 overflow-hidden border-primary/30 bg-card/95 p-0 font-mono shadow-[0_24px_60px_-24px_oklch(0.06_0.02_250/90%)]">
+        <DialogContent
+          className="grid-rows-[auto_1fr_auto] gap-0 overflow-hidden border-primary/30 bg-card/95 p-0 font-mono shadow-[0_24px_60px_-24px_oklch(0.06_0.02_250/90%)] sm:max-w-[calc(100%-2rem)]"
+          style={
+            size
+              ? { width: size.w, height: size.h, maxWidth: "none", maxHeight: "none" }
+              : { width: "min(90vw, 64rem)", height: "82vh" }
+          }
+        >
           <LiveProcessBody projectId={projectId} title={title} />
+          <div
+            title="拖拽调整大小 · 双击恢复默认"
+            onMouseDown={onResizeStart}
+            onDoubleClick={resetSize}
+            className="absolute bottom-0 right-0 z-10 size-5 cursor-nwse-resize touch-none select-none"
+            style={{
+              background:
+                "linear-gradient(135deg, transparent 0 55%, currentColor 55% 62%, transparent 62% 72%, currentColor 72% 79%, transparent 79%)",
+              opacity: 0.45,
+            }}
+          />
         </DialogContent>
       )}
     </Dialog>
@@ -168,7 +248,7 @@ function LiveProcessBody({ projectId, title }: { projectId: string; title?: stri
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="h-[75vh] space-y-1 overflow-y-auto bg-black/60 px-4 py-3 text-xs leading-relaxed"
+        className="min-h-0 flex-1 space-y-1 overflow-y-auto bg-black/60 px-4 py-3 text-xs leading-relaxed"
       >
         {lines.length === 0 ? (
           <p className="py-10 text-center text-muted-foreground">
