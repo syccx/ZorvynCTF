@@ -71,6 +71,12 @@ class CodexDriver(RegexSessionDriver):
 
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
         env = worker.env
+        # CODEX_LOCAL_BASE_URL lets host-side callers (dispatcher healthcheck,
+        # server test endpoint) reach the model via a host-reachable alias
+        # (e.g. http://127.0.0.1:3425/v1) while the container-side codex CLI
+        # keeps using CODEX_BASE_URL (e.g. http://host.docker.internal:3425/v1).
+        # 与 claudecode adapter 的 ANTHROPIC_LOCAL_BASE_URL 同一模式。
+        base_url = env.get("CODEX_LOCAL_BASE_URL") or env["CODEX_BASE_URL"]
         headers = {
             "Authorization": f"Bearer {env['OPENAI_API_KEY']}",
             "content-type": "application/json",
@@ -78,7 +84,7 @@ class CodexDriver(RegexSessionDriver):
         proxies = proxies_from_env(env)
         path, body = _ping_body(env, "responses")
         result = http_ping(
-            f"{env['CODEX_BASE_URL']}{path}",
+            f"{base_url}{path}",
             headers=headers,
             json_body=body,
             timeout=timeout,
@@ -96,7 +102,7 @@ class CodexDriver(RegexSessionDriver):
         # /chat/completions，2xx 说明网关活着、key 有效，判健康。
         chat_path, chat_body = _ping_body(env, "chat")
         fallback = http_ping(
-            f"{env['CODEX_BASE_URL']}{chat_path}",
+            f"{base_url}{chat_path}",
             headers=headers,
             json_body=chat_body,
             timeout=timeout,
