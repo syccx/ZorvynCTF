@@ -346,7 +346,10 @@ def get_conn() -> Generator[sqlite3.Connection, None, None]:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     # uvicorn 线程池 + WP/后台线程并发写：等锁而不是立刻抛 database is locked。
-    conn.execute("PRAGMA busy_timeout=5000")
+    # 5000 不够——多容器并发跑题时 task.output 写入密集，events 竞争下 5s 内
+    # 等不到锁就 500，dispatcher 心跳跟着超时误杀正在跑的任务（真实事故：
+    # proj_082 explore i006/i007 被误判 heartbeat lost）。提到 15s。
+    conn.execute("PRAGMA busy_timeout=15000")
     try:
         yield conn
         conn.commit()

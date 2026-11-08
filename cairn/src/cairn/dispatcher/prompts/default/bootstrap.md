@@ -38,5 +38,7 @@ Only return the following after you have confirmed that Goal has been satisfied:
 ```
 {hints}
 ```
+
+Treat the Hints section as operator guidance with high priority: when a hint describes a working path, parameters, or pitfalls, follow it instead of re-deriving from scratch. Only deviate when you have concrete evidence the hint is wrong, and say so explicitly in your summary.
 {techniques_section}
 {kb_section}
