@@ -279,6 +279,10 @@ def call_worker_llm(env: dict[str, str], prompt: str, *, timeout: tuple[float, f
         )
         text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
     elif env.get("CODEX_BASE_URL") and env.get("CODEX_MODEL"):
+        # CODEX_LOCAL_BASE_URL: host-reachable alias for server-side calls when
+        # CODEX_BASE_URL targets the container network (host.docker.internal) —
+        # the host often cannot loop back through that name (502/timeout).
+        codex_base = env.get("CODEX_LOCAL_BASE_URL") or env["CODEX_BASE_URL"]
         headers = {
             "Authorization": f"Bearer {env.get('OPENAI_API_KEY', '')}",
             "content-type": "application/json",
@@ -296,7 +300,7 @@ def call_worker_llm(env: dict[str, str], prompt: str, *, timeout: tuple[float, f
             # Gateway only speaks Chat Completions (FHL, Ollama /v1) — skip the
             # /responses attempt that would just burn a round-trip on a 404/502.
             data = _post_llm_json(
-                env["CODEX_BASE_URL"].rstrip("/") + "/chat/completions", headers, chat_payload,
+                codex_base.rstrip("/") + "/chat/completions", headers, chat_payload,
                 timeout=llm_timeout,
             )
             text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
@@ -311,7 +315,7 @@ def call_worker_llm(env: dict[str, str], prompt: str, *, timeout: tuple[float, f
             }
             try:
                 data = _post_llm_json(
-                    env["CODEX_BASE_URL"].rstrip("/") + "/responses",
+                    codex_base.rstrip("/") + "/responses",
                     headers,
                     response_payload,
                     timeout=llm_timeout,
@@ -328,7 +332,7 @@ def call_worker_llm(env: dict[str, str], prompt: str, *, timeout: tuple[float, f
                 # Some OpenAI-compatible gateways accept Codex credentials but only
                 # expose the Chat Completions wire format.
                 data = _post_llm_json(
-                    env["CODEX_BASE_URL"].rstrip("/") + "/chat/completions",
+                    codex_base.rstrip("/") + "/chat/completions",
                     headers,
                     chat_payload,
                     timeout=llm_timeout,
