@@ -31,7 +31,10 @@ PREPROBE_THRESHOLD = 100 * 1024 * 1024
 _EXTRACT_SIGNATURES = ("SquashFS", "CramFS", "JFFS2", "cpio", "U-Boot", "uImage")
 
 # 镜像与挂载点（与 dispatcher 侧约定一致）。
-IMAGE = "cairn-kali:latest"
+# 镜像不硬编码 tag：预跑容器需要 binwalk，dispatcher 现役 worker 镜像一定有
+# （cairn-kali:v2 实测有，上游 ghcr 镜像也有）——从 app_config 读同一个 image，
+# 镜像升级只改配置中心不改代码。读不到时退回最近的已知可用 tag。
+IMAGE_FALLBACK = "cairn-kali:v2"
 _MOUNT_INNER = "/data"
 
 # 签名摘要最多保留的行数（hint 是给 LLM 读的，9GB 固件可能命中几百个签名）。
@@ -68,11 +71,41 @@ def schedule_probe(project_id: str, path: Path, size: int, hint_writer) -> None:
     LOG.info("probe scheduled project=%s file=%s size=%d", project_id, path.name, size)
 
 
-def _probe(project_id: str, path: Path, hint_writer) -> None:
+def _resolve_image() -> str:
+    """预跑镜像 = dispatcher 现役 worker 镜像（app_config.container_json.image）。
+
+    server 与 dispatcher 共库；读不到/解析失败时退回 IMAGE_FALLBACK——
+    总比因一次配置读取失败而放弃预跑好。
+    """
     try:
-        report = _binwalk_scan(path)
+        from cairn.server.db import get_conn
+
+        with get_conn() as conn:
+            row = conn.execute("SELECT container_json FROM app_config WHERE id = 1").fetchone()
+        if row is not None and row["container_json"]:
+            import json
+
+            image = json.loads(row["container_json"]).get("image")
+            if image:
+                return str(image)
+    except Exception:  # noqa: BLE001 — 预跑绝不影响上传路径
+        pass
+    return IMAGE_FALLBACK
+
+
+def _probe(project_id: str, path: Path, hint_writer) -> None:
+    marker = path.parent / f"{path.name}.probe"
+    image = _resolve_image()
+    try:
+        report = _binwalk_scan(path, image)
     except Exception:
         LOG.warning("probe scan failed project=%s file=%s", project_id, path.name, exc_info=True)
+        # 扫描失败（Docker 没起/镜像缺失）时清掉 marker：下次重传同一附件
+        # 还能再试——失败是环境问题，不该永久禁用预跑。
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
         return
     lines = [line for line in report.splitlines() if line.strip()]
     summary = "\n".join(lines[:_REPORT_MAX_LINES])
@@ -82,7 +115,7 @@ def _probe(project_id: str, path: Path, hint_writer) -> None:
     extract_note = ""
     if needs_extract:
         try:
-            _binwalk_extract_detached(path)
+            _binwalk_extract_detached(path, image)
             extract_note = (
                 f"\n命中固件打包格式，已后台 binwalk -Me 提取，产物将出现在 "
                 f"{path.name}.extracted/（提取完成前该目录可能尚不存在）。"
@@ -101,13 +134,13 @@ def _probe(project_id: str, path: Path, hint_writer) -> None:
     LOG.info("probe done project=%s file=%s extract=%s", project_id, path.name, needs_extract)
 
 
-def _binwalk_scan(path: Path) -> str:
+def _binwalk_scan(path: Path, image: str) -> str:
     import docker
 
     client = docker.from_env()
     mounts = {str(path.parent): {"bind": _MOUNT_INNER, "mode": "ro"}}
     output = client.containers.run(
-        IMAGE,
+        image,
         ["binwalk", f"{_MOUNT_INNER}/{path.name}"],
         volumes=mounts,
         remove=True,
@@ -115,13 +148,13 @@ def _binwalk_scan(path: Path) -> str:
     return output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output)
 
 
-def _binwalk_extract_detached(path: Path) -> None:
+def _binwalk_extract_detached(path: Path, image: str) -> None:
     import docker
 
     client = docker.from_env()
     mounts = {str(path.parent): {"bind": _MOUNT_INNER, "mode": "rw"}}
     client.containers.run(
-        IMAGE,
+        image,
         ["binwalk", "-Me", "--directory", _MOUNT_INNER, f"{_MOUNT_INNER}/{path.name}"],
         volumes=mounts,
         remove=True,
