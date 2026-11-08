@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from typing import Any
 
 from cairn.dispatcher.protocol.client import CairnClient
 
@@ -108,6 +109,89 @@ class LiveOutputReporter:
             if isinstance(text, str) and text.strip():
                 self._emit("result", _compact(text, MAX_TEXT_CHARS))
             self._emit_usage(message)
+        elif kind in ("thread.started", "turn.started"):
+            # codex exec --json: session lifecycle markers.
+            thread_id = message.get("thread_id")
+            self._emit("system", _compact(f"codex 会话启动 thread={thread_id}" if thread_id else "codex turn 开始", 200))
+        elif kind in ("item.started", "item.updated", "item.completed"):
+            # codex exec --json: per-item agent events (reasoning / command /
+            # agent_message / ...). started+completed for the same item repeat
+            # content — only surface completed items to avoid double posts.
+            if kind != "item.completed":
+                return
+            self._handle_codex_item(message.get("item"))
+        elif kind == "turn.failed":
+            error = message.get("error")
+            text = error.get("message") if isinstance(error, dict) else str(error)
+            self._emit("result", _compact(f"turn 失败: {text}", MAX_TEXT_CHARS))
+        elif kind == "turn.completed":
+            self._emit_usage_codex(message.get("usage"))
+        elif kind == "error":
+            text = message.get("message") or json.dumps(message, ensure_ascii=False)
+            self._emit("system", _compact(f"codex: {text}", 500))
+
+    def _handle_codex_item(self, item: Any) -> None:
+        """Translate one codex item.completed payload into task.output events."""
+        if not isinstance(item, dict):
+            return
+        item_type = item.get("type")
+        if item_type == "reasoning":
+            # 模型思考摘要（codex 把 reasoning summary 放在 text 字段）。
+            text = item.get("text") or item.get("content")
+            if isinstance(text, str) and text.strip():
+                self._emit("thinking", _compact(text))
+        elif item_type == "agent_message":
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                self._emit("assistant", _compact(text))
+        elif item_type in ("command_execution", "local_shell_call", "function_call", "custom_tool_call", "mcp_tool_call"):
+            # 工具/命令执行：挑最有信息量的字段做一行摘要。
+            brief = (
+                item.get("command")
+                or item.get("input")
+                or item.get("arguments")
+                or item.get("tool")
+                or item.get("name")
+            )
+            if isinstance(brief, (dict, list)):
+                brief = json.dumps(brief, ensure_ascii=False)
+            name = item.get("tool") or item.get("name") or item_type
+            self._emit("tool", _compact(f"{name} → {brief}", 400))
+        elif item_type == "web_search":
+            self._emit("tool", _compact(f"web_search → {item.get('query')}", 300))
+        elif item_type == "todo_list":
+            self._emit("tool", _compact(f"todo 更新 → {item.get('items')}", 400))
+        # 其他 item 类型（file_change 等）按需补充；未识别的静默丢弃。
+
+    def _emit_usage_codex(self, usage: Any) -> None:
+        """codex turn.completed carries usage — same task.usage event as claude."""
+        if not isinstance(usage, dict):
+            return
+
+        def _int(key: str) -> int:
+            value = usage.get(key)
+            return value if isinstance(value, int) else 0
+
+        payload = {
+            "task": self._task_type,
+            "worker": self._worker_name,
+            "input_tokens": _int("input_tokens"),
+            "output_tokens": _int("output_tokens"),
+            "cache_read_tokens": _int("cached_input_tokens"),
+            "cache_creation_tokens": 0,
+            "cost_usd": None,
+        }
+        counted = (
+            payload["input_tokens"],
+            payload["output_tokens"],
+            payload["cache_read_tokens"],
+        )
+        if not any(counted):
+            return
+        try:
+            self._client.post_event("task.usage", payload, project_id=self._project_id)
+        except Exception as exc:  # 统计丢失无关紧要
+            LOG.debug("task.usage post failed project=%s error=%s", self._project_id, exc)
 
     def _emit_usage(self, message: dict) -> None:
         """claude CLI 的 result 消息带 usage/total_cost_usd——采样成 task.usage 事件供统计。"""

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from cairn.dispatcher.config import WorkerConfig
 from cairn.dispatcher.workers.base import DriverResult, RegexSessionDriver
 from cairn.dispatcher.workers.health import HealthResult, http_ping, proxies_from_env
@@ -69,6 +71,58 @@ class CodexDriver(RegexSessionDriver):
     def local_binary(self) -> str | None:
         return "codex"
 
+    def extract_session(self, session: str | None, stdout: str, stderr: str) -> str | None:
+        """Thread id from `codex exec --json` stdout, falling back to stderr regex.
+
+        In --json mode the CLI no longer prints "session id: ..." to stderr;
+        the thread id arrives as the thread.started event's thread_id field.
+        """
+        if session:
+            return session
+        for line in stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                isinstance(event, dict)
+                and event.get("type") == "thread.started"
+            ):
+                thread_id = event.get("thread_id")
+                if isinstance(thread_id, str) and thread_id:
+                    return thread_id
+        return super().extract_session(session, stdout, stderr)
+
+    def extract_response_text(self, stdout: str, stderr: str) -> str:
+        """Final agent message from `codex exec --json` JSONL stdout.
+
+        exec --json wraps everything in NDJSON events; the payload the task
+        runners parse (conclude JSON etc.) lives in the last agent_message
+        item. Without --json (legacy local mode) stdout is already plain text.
+        """
+        if not stdout.lstrip().startswith('{"'):
+            return stdout
+        last_message: str | None = None
+        for line in stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "item.completed":
+                continue
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    last_message = text
+        return last_message if last_message is not None else stdout
+
     def check_health(self, worker: WorkerConfig, *, timeout: float) -> HealthResult:
         env = worker.env
         # CODEX_LOCAL_BASE_URL lets host-side callers (dispatcher healthcheck,
@@ -123,6 +177,7 @@ class CodexDriver(RegexSessionDriver):
                 argv=[
                     "codex",
                     "exec",
+                    "--json",
                     "--dangerously-bypass-approvals-and-sandbox",
                     "--",
                     prompt,
@@ -133,6 +188,7 @@ class CodexDriver(RegexSessionDriver):
             argv=[
                 "codex",
                 "exec",
+                "--json",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--model",
                 env["CODEX_MODEL"],
@@ -149,6 +205,7 @@ class CodexDriver(RegexSessionDriver):
                 "exec",
                 "resume",
                 session,
+                "--json",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--",
                 prompt,
@@ -159,6 +216,7 @@ class CodexDriver(RegexSessionDriver):
             "exec",
             "resume",
             session,
+            "--json",
             "--dangerously-bypass-approvals-and-sandbox",
             "--model",
             env["CODEX_MODEL"],
