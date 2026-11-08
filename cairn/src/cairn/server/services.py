@@ -18,13 +18,33 @@ def next_project_id(conn: sqlite3.Connection) -> str:
     return f"proj_{row['value']:03d}"
 
 
+_SCOPED_TABLES = {"fact": "facts", "intent": "intents", "hint": "hints"}
+
+
 def _next_scoped_id(
     conn: sqlite3.Connection, kind: str, prefix: str, project_id: str
 ) -> str:
+    table = _SCOPED_TABLES[kind]
     conn.execute(
         "INSERT OR IGNORE INTO scoped_counters (project_id, kind, value) VALUES (?, ?, 0)",
         (project_id, kind),
     )
+    # 自愈对齐：计数器行可能缺失或落后于表内实际数据（旧库迁移、外部导入、
+    # 手工清理都会造成），不对齐就会发出撞 UNIQUE 的编号 → 500 死循环
+    # （真实事故：proj_001 无 intent 计数行，i001 反复重发，reason 全挂，
+    # magpie 被连续失败退避隔离，新题无人派活）。只增不减。
+    row = conn.execute(
+        f"SELECT MAX(CAST(SUBSTR(id, ?) AS INTEGER)) FROM {table} "
+        "WHERE project_id = ? AND id LIKE ?",
+        (len(prefix) + 1, project_id, prefix + "%"),
+    ).fetchone()
+    max_existing = row[0] if row is not None else None
+    if max_existing:
+        conn.execute(
+            "UPDATE scoped_counters SET value = MAX(value, ?) "
+            "WHERE project_id = ? AND kind = ?",
+            (max_existing, project_id, kind),
+        )
     conn.execute(
         "UPDATE scoped_counters SET value = value + 1 WHERE project_id = ? AND kind = ?",
         (project_id, kind),
