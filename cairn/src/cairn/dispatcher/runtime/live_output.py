@@ -38,8 +38,8 @@ def _tool_brief(name: str, payload: dict) -> str:
     for key in ("command", "cmd", "prompt", "file_path", "path", "url", "pattern", "query"):
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
-            return _compact(value, 300)
-    return _compact(payload, 300)
+            return _compact(value, 800)
+    return _compact(payload, 800)
 
 
 class LiveOutputReporter:
@@ -156,7 +156,7 @@ class LiveOutputReporter:
             if isinstance(brief, (dict, list)):
                 brief = json.dumps(brief, ensure_ascii=False)
             name = item.get("tool") or item.get("name") or item_type
-            self._emit("tool", _compact(f"{name} → {brief}", 400))
+            self._emit("tool", _compact(f"{name} → {brief}", 800))
         elif item_type == "web_search":
             self._emit("tool", _compact(f"web_search → {item.get('query')}", 300))
         elif item_type == "todo_list":

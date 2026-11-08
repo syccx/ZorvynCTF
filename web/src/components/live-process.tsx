@@ -69,7 +69,7 @@ export function LiveProcessSheet({ projectId, title, open, onOpenChange }: LiveP
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {projectId && (
-        <DialogContent className="max-w-3xl gap-0 overflow-hidden border-primary/30 bg-card/95 p-0 font-mono shadow-[0_24px_60px_-24px_oklch(0.06_0.02_250/90%)]">
+        <DialogContent className="max-w-[min(90vw,64rem)] gap-0 overflow-hidden border-primary/30 bg-card/95 p-0 font-mono shadow-[0_24px_60px_-24px_oklch(0.06_0.02_250/90%)]">
           <LiveProcessBody projectId={projectId} title={title} />
         </DialogContent>
       )}
@@ -168,7 +168,7 @@ function LiveProcessBody({ projectId, title }: { projectId: string; title?: stri
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="h-[62vh] space-y-1 overflow-y-auto bg-black/60 px-4 py-3 text-xs leading-relaxed"
+        className="h-[75vh] space-y-1 overflow-y-auto bg-black/60 px-4 py-3 text-xs leading-relaxed"
       >
         {lines.length === 0 ? (
           <p className="py-10 text-center text-muted-foreground">
