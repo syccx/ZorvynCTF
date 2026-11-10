@@ -15,6 +15,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { Paperclip } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   createChallenge,
@@ -45,6 +46,7 @@ export function ChallengeWizard({
   const [envUrl, setEnvUrl] = React.useState("");
   const [goalText, setGoalText] = React.useState("");
   const [hint, setHint] = React.useState("");
+  const [files, setFiles] = React.useState<File[]>([]);
   const [saving, setSaving] = React.useState(false);
   const { t } = useLang();
 
@@ -58,6 +60,7 @@ export function ChallengeWizard({
       setEnvUrl("");
       setGoalText("");
       setHint("");
+      setFiles([]);
     }
   }, [open]);
 
@@ -80,7 +83,49 @@ export function ChallengeWizard({
     };
     setSaving(true);
     try {
-      await createChallenge(body);
+      const created = await createChallenge(body);
+      // 建题后立即带上附件（走既有上传接口，失败不阻塞建题本身）。
+      if (files.length > 0) {
+        let uploaded = 0;
+        for (const file of files) {
+          try {
+            const form = new FormData();
+            form.append("file", file);
+            const response = await fetch(
+              `/api/cairn/challenges/${created.id}/attachments`,
+              { method: "POST", body: form },
+            );
+            if (!response.ok) {
+              let detail = `HTTP ${response.status}`;
+              try {
+                const errBody = await response.json();
+                if (errBody && typeof errBody === "object" && "detail" in errBody) {
+                  detail = String(errBody.detail);
+                }
+              } catch {
+                // 非 JSON 错误体，保留状态码
+              }
+              toast.error(t("cw.toast.attachmentFailed", { name: file.name }), {
+                description: detail,
+              });
+              continue;
+            }
+            uploaded += 1;
+          } catch (uploadError) {
+            toast.error(t("cw.toast.attachmentFailed", { name: file.name }), {
+              description:
+                uploadError instanceof Error
+                  ? uploadError.message
+                  : String(uploadError),
+            });
+          }
+        }
+        if (uploaded > 0) {
+          toast.success(
+            t("cw.toast.attachmentsUploaded", { n: uploaded }),
+          );
+        }
+      }
       toast.success(t("cw.toast.created", { title: body.title }), {
         description: t("cw.toast.created.desc"),
       });
@@ -213,6 +258,35 @@ export function ChallengeWizard({
                 placeholder={t("cw.f.hint.placeholder")}
                 className="min-h-16 font-mono text-xs"
               />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="challenge-attachments">{t("cw.f.attachments")}</Label>
+              <label
+                htmlFor="challenge-attachments"
+                className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-border/70 px-3 py-2.5 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+              >
+                <Paperclip className="size-3.5 shrink-0" />
+                <span className="truncate font-mono">
+                  {files.length > 0
+                    ? files.map((f) => f.name).join(", ")
+                    : t("cw.f.attachments.pick")}
+                </span>
+              </label>
+              <input
+                id="challenge-attachments"
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  setFiles(Array.from(e.target.files ?? []));
+                  // 允许重复选择同一批文件（清空 value 让 change 再次触发）
+                  e.target.value = "";
+                }}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t("cw.f.attachments.hint")}
+              </p>
             </div>
           </div>
 

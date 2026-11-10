@@ -722,9 +722,17 @@ const DICT = {
   "cw.err.title": ["请填写题目名称", "Challenge title is required"],
   "cw.toast.created": ["已创建 {title}", "{title} created"],
   "cw.toast.created.desc": [
-    "攻击图已初始化，Dispatcher 将自动开始调度 Agent；有附件的题记得去详情页「题目附件」上传（容器内自动挂载）",
-    "Attack graph initialized — the dispatcher starts scheduling agents automatically. For challenges with files, upload them under \"Attachments\" in the detail page (auto-mounted in the container).",
+    "攻击图已初始化，Dispatcher 将自动开始调度 Agent；附件会随创建一并上传（容器内自动挂载）",
+    "Attack graph initialized — the dispatcher starts scheduling agents automatically. Attachments are uploaded along with creation (auto-mounted in the container).",
   ],
+  "cw.toast.attachmentFailed": ["附件上传失败：{name}", "Attachment upload failed: {name}"],
+  "cw.toast.attachmentsUploaded": ["已上传 {n} 个附件", "{n} attachment(s) uploaded"],
+  "cw.f.attachments": ["附件（可选）", "Attachments (optional)"],
+  "cw.f.attachments.hint": [
+    "创建后自动上传，容器内挂到 /home/kali/attachments",
+    "Uploaded right after creation; mounted at /home/kali/attachments in the container",
+  ],
+  "cw.f.attachments.pick": ["选择文件…", "Choose files…"],
   "cw.toast.failed": ["创建失败", "Create failed"],
 
   // ---- import dialog ----
