@@ -491,3 +491,43 @@ def test_reap_futures_backs_off_on_failure_streak() -> None:
     assert "FHL" not in loop.worker_unhealthy_until  # 才 4 次
     _run_one("failed")
     assert loop.worker_unhealthy_until.get("FHL", 0) > _time.time()
+
+
+def test_unhealthy_isolation_shorter_for_sole_worker() -> None:
+    """唯一启用 worker 被 unhealthy → 隔离 60s；多 worker 场景维持 300s。
+
+    真实事故（2026-11-10）：中转站 30 RPM 限流把健康检查 SSL 掐断 → 误判
+    unhealthy → 唯一 worker 隔离 300s → 三题全场停摆。限流窗口只有 1 分钟。
+    """
+    import time as _time
+
+    from cairn.dispatcher.scheduler import loop as loop_mod
+
+    task = RunningTask("proj_001", "explore", "志心", TaskCancellation())
+
+    # 唯一 worker：60s
+    loop = _loop()
+    loop._failure_streaks = {}
+    loop.futures = {}
+    loop.config = SimpleNamespace(workers=[SimpleNamespace(name="志心")])
+    fut = Future()
+    fut.set_result("unhealthy")
+    loop.futures = {fut: task}
+    loop._reap_futures()
+    until = loop.worker_unhealthy_until["志心"]
+    assert until - _time.time() <= loop_mod.UNHEALTHY_RETRY_AFTER_SINGLE_WORKER_SECONDS
+    assert until - _time.time() > loop_mod.UNHEALTHY_RETRY_AFTER_SINGLE_WORKER_SECONDS - 30
+
+    # 多 worker：维持 300s
+    loop2 = _loop()
+    loop2._failure_streaks = {}
+    loop2.futures = {}
+    loop2.config = SimpleNamespace(
+        workers=[SimpleNamespace(name="志心"), SimpleNamespace(name="magpie")]
+    )
+    fut2 = Future()
+    fut2.set_result("unhealthy")
+    loop2.futures = {fut2: task}
+    loop2._reap_futures()
+    until2 = loop2.worker_unhealthy_until["志心"]
+    assert until2 - _time.time() > loop_mod.UNHEALTHY_RETRY_AFTER_SECONDS - 30

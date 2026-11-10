@@ -30,6 +30,9 @@ LOG = logging.getLogger(__name__)
 # is quarantined so dispatch falls through to the next worker instead of
 # re-testing the dead one on every tick.
 UNHEALTHY_RETRY_AFTER_SECONDS = 300
+# 唯一启用 worker 被 unhealthy 时的隔离期：限流（如中转站 30 RPM）窗口只有
+# 1 分钟，隔离 300s 只会让全场干等。60s 后重试，任务失败成本由重试承担。
+UNHEALTHY_RETRY_AFTER_SINGLE_WORKER_SECONDS = 60
 # When startup healthchecks fail for every worker, re-test after this long
 # instead of exiting — the run loop stays alive and recovers on its own.
 STARTUP_HEALTHCHECK_RETRY_INTERVAL = 120.0
@@ -867,7 +870,18 @@ class DispatcherLoop:
                 else:
                     self._failure_streaks.pop(task.worker_name, None)
                 if outcome == "unhealthy":
+                    # 健康检查失败常见于中转站限流（30 RPM 窗口只有 1 分钟）或
+                    # 网络抖动，worker 本身没坏。隔离期比窗口长很多时，单 worker
+                    # 部署会全场停摆 5 分钟（真实事故 2026-11-10：唯一 worker 被
+                    # 429/SSL 掐断误判，三题排队干等 300s）。折中：任务结束还能
+                    # 立即重试探测，隔离 60s 只跳过当前 tick。
                     retry_after_seconds = UNHEALTHY_RETRY_AFTER_SECONDS
+                    # getattr 兜底：测试路径可能绕过 __init__，config 缺失时按多 worker 处理
+                    config = getattr(self, "config", None)
+                    if config is not None:
+                        enabled_names = [w.name for w in config.workers]
+                        if enabled_names == [task.worker_name]:
+                            retry_after_seconds = UNHEALTHY_RETRY_AFTER_SINGLE_WORKER_SECONDS
                     self.worker_unhealthy_until[task.worker_name] = time.time() + retry_after_seconds
                     LOG.info(
                         "worker marked unhealthy worker=%s retry_after=%.0fs",
