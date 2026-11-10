@@ -54,14 +54,17 @@ def _dedupe(seen: set[str], name: str, fallback: str) -> str:
 
 def challenge_info_markdown(row) -> str:
     """题面信息块（不含 flag——WP 里已经有了）。"""
+    from cairn.server.routers.export import format_export_timestamp
+
     parts = [f"# {row['title']}", ""]
     meta = [f"- 分类：{str(row['category'] or 'misc').upper()}"]
     if row["points"]:
         meta.append(f"- 分值：{row['points']}")
     if row["difficulty"]:
         meta.append(f"- 难度：{row['difficulty']}/10")
-    if row["solved_at"]:
-        meta.append(f"- 解决时间：{row['solved_at']}")
+    solved_at = format_export_timestamp(row["solved_at"])
+    if solved_at:
+        meta.append(f"- 解决时间：{solved_at}")
     parts.append("\n".join(meta))
     parts.append("")
     if row["description"] and row["description"].strip():
