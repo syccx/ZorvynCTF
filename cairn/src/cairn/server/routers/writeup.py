@@ -160,3 +160,33 @@ def download_competition_writeup_docx(competition_id: str):
             )
         },
     )
+
+
+@router.get("/competitions/{competition_id}/export-archive.zip")
+def download_competition_archive(competition_id: str):
+    """赛后复盘包：ZIP 内按 赛事/题目/{题目,WP} 组织，只含已解出的题。
+
+    与单文件 WP 合集互补：这个给按题归档的复盘流程，附件原样进包。
+    """
+    from cairn.server.export_archive import build_archive
+
+    with get_conn() as conn:
+        try:
+            content, comp_name, included, missing = build_archive(conn, competition_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    if included == 0 and not missing:
+        raise HTTPException(404, "No solved challenges in this competition yet")
+
+    ascii_name = f"archive-{competition_id}.zip"
+    pretty_name = quote(f"{comp_name}-复盘包.zip")
+    return Response(
+        content=content,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{pretty_name}"
+            )
+        },
+    )

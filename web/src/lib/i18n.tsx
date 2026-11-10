@@ -77,6 +77,12 @@ const DICT = {
   ],
   "ch.hub.exportWpDone": ["WP 合集已导出", "Writeup bundle exported"],
   "ch.hub.exportWpFailed": ["WP 合集导出失败", "Writeup export failed"],
+  "ch.hub.exportArchive": [
+    "导出复盘包（按题目分文件夹，含附件与 WP，ZIP）",
+    "Export replay archive (per-challenge folders with attachments & writeups, ZIP)",
+  ],
+  "ch.hub.exportArchiveDone": ["复盘包已导出", "Replay archive exported"],
+  "ch.hub.exportArchiveFailed": ["复盘包导出失败", "Replay archive export failed"],
   "ch.back": ["返回赛事", "Back to competitions"],
   "ch.tab.all": ["全部", "All"],
   "ch.deleteCompetition": ["删除这场比赛", "Delete this competition"],

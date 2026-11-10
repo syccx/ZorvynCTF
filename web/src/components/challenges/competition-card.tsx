@@ -3,7 +3,7 @@
 import * as React from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { ArrowUpRight, FileDown, Plug, Target, Trash2, Trophy } from "lucide-react";
+import { ArrowUpRight, FileDown, FolderDown, Plug, Target, Trash2, Trophy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { deleteCompetition, type CompetitionSummary } from "@/lib/cairn";
@@ -55,6 +55,41 @@ export function CompetitionCard({ competition, onChanged }: CompetitionCardProps
       toast.success(t("ch.hub.exportWpDone"));
     } catch (error) {
       toast.error(t("ch.hub.exportWpFailed"), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /** 赛后复盘包：ZIP 里按 赛事/题目/{题目,WP} 分文件夹，附件原样进包。 */
+  async function exportArchive(event: React.MouseEvent) {
+    event.stopPropagation();
+    try {
+      const response = await fetch(
+        `/api/cairn/competitions/${competition.id}/export-archive.zip`,
+      );
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const body = await response.json();
+          if (body && typeof body === "object" && "detail" in body) {
+            detail = String(body.detail);
+          }
+        } catch {
+          // 非 JSON 错误体，保留 HTTP 状态码
+        }
+        toast.error(t("ch.hub.exportArchiveFailed"), { description: detail });
+        return;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `${competition.name}-复盘包.zip`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+      toast.success(t("ch.hub.exportArchiveDone"));
+    } catch (error) {
+      toast.error(t("ch.hub.exportArchiveFailed"), {
         description: error instanceof Error ? error.message : String(error),
       });
     }
@@ -118,6 +153,17 @@ export function CompetitionCard({ competition, onChanged }: CompetitionCardProps
             onClick={exportWriteups}
           >
             <FileDown className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-8 text-muted-foreground hover:text-primary"
+            title={t("ch.hub.exportArchive")}
+            aria-label={t("ch.hub.exportArchive")}
+            disabled={competition.solved_count === 0}
+            onClick={exportArchive}
+          >
+            <FolderDown className="size-3.5" />
           </Button>
           <Button
             variant="ghost"

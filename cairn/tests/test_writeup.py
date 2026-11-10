@@ -411,3 +411,117 @@ def test_call_worker_llm_passes_timeout_to_post(monkeypatch) -> None:
     out = writeup_service.call_worker_llm(env, "p", timeout=(1, 99))
     assert out == "ok"
     assert captured["timeout"] == (1, 99)
+
+
+# ---------------------------------------------------------------- 复盘包导出 --
+
+def _prepare_archive_competition(client: TestClient) -> dict:
+    """两道已解出题：一道有 WP+附件，一道只有 WP；一道未解出（不应收录）。"""
+    import io
+
+    competition = client.post(
+        "/competitions", json={"name": "复盘杯", "notes": ""}
+    ).json()
+    with_wp = _bundle_challenge(client, competition["id"], "有Writeup的题")
+    no_wp = _bundle_challenge(client, competition["id"], "缺WP/的题")
+    unsolved = _bundle_challenge(client, competition["id"], "未解出的题")
+    for challenge_id in (with_wp, no_wp):
+        assert (
+            client.post(
+                f"/challenges/{challenge_id}/flags",
+                json={"flag": f"flag{{{challenge_id}}}", "result": "correct"},
+            ).status_code
+            == 201
+        )
+    assert _await_writeup(client, with_wp) is not None
+    assert _await_writeup(client, no_wp) is not None
+    # 模拟 no_wp 的 WP 丢失；unsolved 保持无 WP 也未解出
+    from cairn.server.db import get_conn
+
+    with get_conn() as conn:
+        conn.execute("DELETE FROM challenge_writeups WHERE challenge_id = ?", (no_wp,))
+    # 有 WP 的题传一个附件
+    assert (
+        client.post(
+            f"/challenges/{with_wp}/attachments",
+            files={"file": ("chall.zip", io.BytesIO(b"PK\x03\x04fake"), "application/zip")},
+        ).status_code
+        == 201
+    )
+    return {"competition_id": competition["id"], "with_wp": with_wp, "no_wp": no_wp}
+
+
+def test_export_archive_layout_and_contents(client: TestClient) -> None:
+    import zipfile
+
+    data = _prepare_archive_competition(client)
+    response = client.get(
+        f"/competitions/{data['competition_id']}/export-archive.zip"
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+
+    zf = zipfile.ZipFile(BytesIO(response.content))
+    names = zf.namelist()
+    # 根 = 赛事名；题目文件夹按题名；题目/ 有信息 docx + 附件；WP/ 只在有 WP 的题
+    assert "复盘杯/有Writeup的题/题目/题目信息.docx" in names
+    assert "复盘杯/有Writeup的题/题目/chall.zip" in names
+    assert "复盘杯/有Writeup的题/WP/有Writeup的题-WP.docx" in names
+    # 文件名含非法字符 / 被清洗
+    assert "复盘杯/缺WP_的题/题目/题目信息.docx" in names
+    assert "复盘杯/缺WP_的题/WP" not in " ".join(names)
+    # 未解出题不收录
+    assert not any("未解出的题" in n for n in names)
+    # 缺 WP 清单
+    listing = [n for n in names if n.endswith("缺WP清单.txt")]
+    assert listing, "missing-wp listing should exist"
+    assert "缺WP/的题" in zf.read(listing[0]).decode("utf-8")
+    # 题目信息里不出现 flag（flag 只在 WP 里）
+    import re as _re
+
+    from docx import Document as _Doc
+
+    info_doc = _Doc(BytesIO(zf.read("复盘杯/有Writeup的题/题目/题目信息.docx")))
+    info_text = "\n".join(p.text for p in info_doc.paragraphs)
+    assert "flag{" not in info_text
+    assert "题面描述" in info_text
+    # 附件字节原样
+    assert zf.read("复盘杯/有Writeup的题/题目/chall.zip") == b"PK\x03\x04fake"
+
+
+def test_export_archive_404_when_nothing_solved_or_unknown_competition(
+    client: TestClient,
+) -> None:
+    competition = client.post("/competitions", json={"name": "空杯", "notes": ""}).json()
+    _bundle_challenge(client, competition["id"], "没解出")
+    assert (
+        client.get(f"/competitions/{competition['id']}/export-archive.zip").status_code
+        == 404
+    )
+    assert client.get("/competitions/comp_nope/export-archive.zip").status_code == 404
+
+
+def test_export_archive_duplicate_titles_get_distinct_folders(
+    client: TestClient,
+) -> None:
+    import zipfile
+
+    competition = client.post("/competitions", json={"name": "重名杯", "notes": ""}).json()
+    ids = [
+        _bundle_challenge(client, competition["id"], "同名题"),
+        _bundle_challenge(client, competition["id"], "同名题"),
+    ]
+    for challenge_id in ids:
+        assert (
+            client.post(
+                f"/challenges/{challenge_id}/flags",
+                json={"flag": "flag{x}", "result": "correct"},
+            ).status_code
+            == 201
+        )
+        assert _await_writeup(client, challenge_id) is not None
+
+    response = client.get(f"/competitions/{competition['id']}/export-archive.zip")
+    zf = zipfile.ZipFile(BytesIO(response.content))
+    folders = {n.split("/")[1] for n in zf.namelist() if "/" in n}
+    assert folders == {"同名题", "同名题(2)"}
