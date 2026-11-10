@@ -521,7 +521,17 @@ def delete_challenge(challenge_id: str):
         )
         conn.execute("DELETE FROM challenges WHERE id = ?", (challenge_id,))
         if row["project_id"] is not None:
-            conn.execute("DELETE FROM projects WHERE id = ?", (row["project_id"],))
+            project_id = row["project_id"]
+            # 级联清理：请 dispatcher 强删该项目的派发容器。删题只删库行的话，
+            # 正在跑的容器会无人过问到自然结束（心跳 404 只记日志不终止），
+            # 白占 worker 槽位（真实事故：两个僵尸容器占掉 magpie 4 槽中 2 槽）。
+            record_event(
+                conn,
+                "container.cleanup_requested",
+                project_id=project_id,
+                payload={"reason": "challenge_deleted"},
+            )
+            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
 
 
 @router.post("/challenges/{challenge_id}/container/cleanup", status_code=202)

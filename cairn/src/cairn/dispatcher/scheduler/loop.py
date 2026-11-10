@@ -986,10 +986,19 @@ class DispatcherLoop:
             if not project_id:
                 continue
             if project_id in active:
-                LOG.warning(
-                    "skip container cleanup request, project busy project=%s", project_id
-                )
-                continue
+                # summaries 可能是删题前缓存的旧状态；反查一次，项目已不存在
+                # （404）说明是删题级联清理，照删，别把请求吞掉。
+                try:
+                    self.client.get_project(project_id)
+                except requests.HTTPError as exc:
+                    if exc.response is not None and exc.response.status_code == 404:
+                        active.discard(project_id)
+                    # 非 404（server 抖动等）按「项目仍在」处理，跳过等下轮
+                if project_id in active:
+                    LOG.warning(
+                        "skip container cleanup request, project busy project=%s", project_id
+                    )
+                    continue
             container_name = self.container_manager.container_name(project_id)
             if container_name in self._cleanup_pending:
                 continue

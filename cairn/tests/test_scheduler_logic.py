@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import requests
 from concurrent.futures import Future
 from types import SimpleNamespace
 
@@ -352,14 +353,23 @@ class _CleanupContainers:
 
 
 class _EventsClient:
-    def __init__(self, events: list[dict], latest: list[dict] | None = None) -> None:
+    def __init__(self, events: list[dict], latest: list[dict] | None = None,
+                 missing_projects: set[str] | None = None) -> None:
         self._events = events
         self._latest = latest or []
+        self._missing_projects = missing_projects or set()
 
     def get_events(self, **kwargs):
         if kwargs.get("latest"):
             return list(self._latest)
         return [event for event in self._events if event["id"] > kwargs.get("since_id", 0)]
+
+    def get_project(self, project_id: str):
+        if project_id in self._missing_projects:
+            response = requests.Response()
+            response.status_code = 404
+            raise requests.HTTPError(response=response)
+        return object()
 
 
 class _InlineExecutor:
@@ -404,6 +414,27 @@ def test_cleanup_request_skips_active_project() -> None:
     assert containers.removed == []
     # Cursor still advances — the request was consumed, the removal is skipped.
     assert loop._cleanup_request_cursor == 9
+
+
+def test_cleanup_request_deletes_when_project_gone() -> None:
+    """删题级联清理：summaries 缓存里还是 active，但项目已被删（API 404）→ 照删容器。
+
+    真实事故（2026-11-10）：删题只删库行，跑着的容器无人过问，两个僵尸占掉
+    magpie 4 槽中 2 槽。
+    """
+    containers = _CleanupContainers()
+    loop = _cleanup_loop(
+        _EventsClient(
+            [{"id": 11, "project_id": "proj_dead", "payload": {"reason": "challenge_deleted"}}],
+            missing_projects={"proj_dead"},
+        ),
+        containers,
+    )
+
+    loop._process_cleanup_requests([_summary("proj_dead", "active")])
+
+    assert containers.removed == ["cairn-dispatch-proj_dead"]
+    assert loop._cleanup_request_cursor == 11
 
 
 def test_cleanup_request_first_tick_fast_forwards_cursor() -> None:

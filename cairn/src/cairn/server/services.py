@@ -69,10 +69,33 @@ def next_hint_id(conn: sqlite3.Connection, project_id: str) -> str:
     return _next_scoped_id(conn, "hint", "h", project_id)
 
 
+_GLOBAL_TABLES = {
+    "worker": ("worker_configs", "w"),
+    "competition": ("competitions", "comp"),
+    "challenge": ("challenges", "ch"),
+    "technique": ("technique_cards", "tc"),
+    "attachment": ("challenge_attachments", "att"),
+}
+
+
 def _next_global_id(conn: sqlite3.Connection, name: str, prefix: str) -> str:
     conn.execute(
         "INSERT OR IGNORE INTO counters (name, value) VALUES (?, 0)", (name,)
     )
+    # 自愈对齐：计数器可能落后于表内实际数据（手工插入、外部导入的行不走发号器，
+    # 如 w007 magpie 手工加入后 counter 停在 6，之后每次新增 worker 都发 w007
+    # 撞 UNIQUE → 添加模型 HTTP 500）。与 _next_scoped_id 同族修法，只增不减。
+    table, table_prefix = _GLOBAL_TABLES[name]
+    row = conn.execute(
+        f"SELECT MAX(CAST(SUBSTR(id, ?) AS INTEGER)) FROM {table} WHERE id LIKE ?",
+        (len(table_prefix) + 1, table_prefix + "%"),
+    ).fetchone()
+    max_existing = row[0] if row is not None else None
+    if max_existing:
+        conn.execute(
+            "UPDATE counters SET value = MAX(value, ?) WHERE name = ?",
+            (max_existing, name),
+        )
     conn.execute("UPDATE counters SET value = value + 1 WHERE name = ?", (name,))
     row = conn.execute("SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
     assert row is not None
