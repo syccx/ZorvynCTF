@@ -648,6 +648,28 @@ def create_challenge_flag(challenge_id: str, body: CreateChallengeFlagRequest):
                 "UPDATE challenges SET solved_at = ?, updated_at = ? WHERE id = ?",
                 (now, now, challenge_id),
             )
+        # wrong flag 反馈必须进黑板：agent 不知道平台判错就会抱着假 flag 冲 goal
+        # （真实事故 2026-11-11 秘笈壹·飞九宫：agent 解出 decoy flag 宣告完成，
+        # 用户提交判 wrong 后项目已 completed，全场停摆且 agent 毫不知情）。
+        if body.result == "wrong" and row["project_id"] is not None:
+            conn.execute(
+                "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
+                (
+                    next_hint_id(conn, row["project_id"]),
+                    row["project_id"],
+                    f"[操作员反馈] 平台已判定 flag {body.flag} 为错误答案，不要再次提交或把它当作最终结论。"
+                    "已解出的结果若与它同源（同一解码/解密路径），说明那条路通向的是诱饵（decoy），"
+                    "需要换方向或对该结果做进一步变换。",
+                    now,
+                ),
+            )
+            record_event(
+                conn,
+                "hint.created",
+                project_id=row["project_id"],
+                challenge_id=challenge_id,
+                payload={"creator": "system", "reason": "wrong_flag_feedback"},
+            )
         record_event(
             conn,
             "challenge.flag_recorded",
@@ -677,6 +699,36 @@ def create_challenge_flag(challenge_id: str, body: CreateChallengeFlagRequest):
         except HTTPException as exc:
             if exc.status_code not in (403, 409):
                 raise
+    # 反向场景：agent 抱着假 flag 抢先宣告 goal → project completed，但平台判 wrong。
+    # 此时复活项目（completed→active、goal 结论作废），配合上面的 wrong-flag hint
+    # 让 agent 带着反馈继续；否则项目永远停在 completed，用户「再怎么等都没动静」。
+    if body.result == "wrong" and project_id is not None and project_status == "completed":
+        with get_conn() as conn2:
+            reopened = conn2.execute(
+                "UPDATE projects SET status = 'active' WHERE id = ? AND status = 'completed'",
+                (project_id,),
+            ).rowcount
+            if reopened:
+                conn2.execute(
+                    """
+                    UPDATE intents SET to_fact_id = NULL
+                    WHERE project_id = ? AND to_fact_id = 'goal'
+                    """,
+                    (project_id,),
+                )
+                record_event(
+                    conn2,
+                    "project.reopened",
+                    project_id=project_id,
+                    challenge_id=challenge_id,
+                    payload={"reason": "wrong_flag_after_completion"},
+                )
+                LOG.warning(
+                    "project reopened after wrong flag project=%s challenge=%s flag=%s",
+                    project_id,
+                    challenge_id,
+                    body.flag,
+                )
     # 自动生成攻略：flag 确认后后台起草 WP，前端轮询 /writeup 展示。
     if body.result == "correct":
         try:

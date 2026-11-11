@@ -413,3 +413,62 @@ def test_flag_candidates_match_flags_with_spaces_and_quotes(
     assert "flag{xxxx}" not in flags      # x 串是占位符示例，有意排除
     assert "0xGame{...}" not in flags     # 纯占位符
     assert "flag{ }" not in flags         # 纯空白内括号
+
+
+def test_wrong_flag_injects_system_hint_and_reopens_completed_project(
+    client: TestClient,
+) -> None:
+    """wrong flag 反馈必须进黑板 + 完结项目要被复活。
+
+    真实事故（2026-11-11 秘笈壹·飞九宫）：agent 解出 decoy flag 抢先 conclude
+    goal → project completed；用户提交判 wrong 时项目已停摆，且 agent 全程
+    不知情。两个缺陷各打一个补丁。
+    """
+    competition_id = _create_competition(client)
+    challenge = _create_challenge(client, competition_id)
+    project_id = challenge["project_id"]
+
+    # agent 抢先宣告 goal（绕过真实调度）
+    response = client.post(
+        f"/projects/{project_id}/complete",
+        json={"from": ["origin"], "description": "解出 fake{decoy}", "worker": "explorer"},
+    )
+    assert response.status_code == 200
+
+    # 用户提交平台判 wrong 的 flag
+    response = client.post(
+        f"/challenges/{challenge['id']}/flags",
+        json={"flag": "fake{decoy}", "result": "wrong"},
+    )
+    assert response.status_code == 201
+
+    # ① system hint 注入了判错反馈
+    detail = client.get(f"/projects/{project_id}").json()
+    system_hints = [
+        h for h in detail.get("hints", []) if h.get("creator") == "system"
+    ]
+    assert any("fake{decoy}" in h["content"] for h in system_hints), system_hints
+    assert any("错误答案" in h["content"] for h in system_hints)
+
+    # ② completed 项目被复活为 active，goal 结论作废
+    body = client.get(f"/projects/{project_id}").json()
+    assert body["project"]["status"] == "active"
+    goal_intents = [i for i in body["intents"] if i["to"] == "goal"]
+    assert goal_intents == [], goal_intents
+
+    # 项目重新可派活：challenge 状态回到 running（非 solved）
+    ch = client.get(f"/challenges/{challenge['id']}").json()
+    assert ch["solved_at"] is None
+
+
+def test_wrong_flag_hint_not_injected_for_correct(client: TestClient) -> None:
+    """correct flag 不产生 wrong-feedback hint（只走正常完成路径）。"""
+    competition_id = _create_competition(client)
+    challenge = _create_challenge(client, competition_id)
+    client.post(
+        f"/challenges/{challenge['id']}/flags",
+        json={"flag": "flag{yes}", "result": "correct"},
+    )
+    detail = client.get(f"/projects/{challenge['project_id']}").json()
+    system_hints = [h for h in detail.get("hints", []) if h.get("creator") == "system"]
+    assert system_hints == []
