@@ -1,4 +1,4 @@
-# Import Des-CTF-Knowledge technique cards into CairnCTF technique_cards.
+# Import Des-CTF-Knowledge technique cards into Zorvyn CTF technique_cards.
 # Usage:  .\scripts\import-kb-cards.ps1 [-KbRoot "path"] [-DbPath "path"] [-DryRun]
 #
 # ASCII-only on purpose: Windows PowerShell 5.1 reads BOM-less .ps1 as ANSI/GBK,

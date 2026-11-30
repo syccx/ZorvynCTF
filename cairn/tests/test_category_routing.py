@@ -185,6 +185,10 @@ def test_techniques_section_renders_from_packaged_file() -> None:
     # 无分类 / 未知分类 → 整段消失（模板里无痕）
     assert techniques_section(None) == ""
     assert techniques_section("nonexistent-cat") == ""
+    assert "CTF 证据与结题纪律" in techniques_section("other")
+    assert "APNG/透明图中的结构化数据" in techniques_section("misc")
+    assert "glibc 2.34+" in techniques_section("pwn")
+    assert "真实 route" in techniques_section("reverse")
 
 
 def test_render_prompt_strips_empty_section() -> None:

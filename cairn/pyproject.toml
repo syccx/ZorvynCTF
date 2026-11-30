@@ -1,7 +1,7 @@
 [project]
 name = "cairn-ctf"
 version = "0.3.0"
-description = "CairnCTF: CTF-oriented collaborative exploration engine with web console (fork of oritera/Cairn)"
+description = "Zorvyn CTF: CTF-oriented collaborative exploration engine with web console (fork of oritera/Cairn)"
 authors = [
     { name = "leixiao", email = "1729888211@qq.com" }
 ]

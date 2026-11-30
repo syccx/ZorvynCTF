@@ -1,9 +1,10 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import useSWR from "swr";
 import { toast } from "sonner";
-import { Loader2, Plus, RotateCcw, Save, Trash2, DatabaseBackup, Eraser } from "lucide-react";
+import { ArrowUpRight, BookMarked, Loader2, Plus, RotateCcw, Save, Trash2, DatabaseBackup, Eraser } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -27,7 +28,7 @@ import {
   type AppConfigUpdate,
 } from "@/lib/cairn";
 import { WatchdogCard } from "@/components/settings/watchdog-card";
-import { KnowledgeCard } from "@/components/settings/knowledge-card";
+import { downloadFromApi } from "@/lib/download";
 
 function HotBadge() {
   const { t } = useLang();
@@ -76,13 +77,41 @@ function NumberField({ id, label, value, onChange, min = 1, suffix }: NumberFiel
 }
 
 
+interface EnvEntry {
+  id: string;
+  key: string;
+  value: string;
+}
+
+const OOB_ENV_KEYS = new Set([
+  "CAIRN_OOB_HOST",
+  "CAIRN_OOB_HTTP_URL",
+  "CAIRN_OOB_DNS_DOMAIN",
+]);
+
+function toEnvEntries(record: Record<string, string>): EnvEntry[] {
+  return Object.entries(record)
+    .filter(([key]) => !OOB_ENV_KEYS.has(key))
+    .map(([key, value], idx) => ({
+      id: `env-${idx}-${key}`,
+      key,
+      value,
+    }));
+}
+
 export default function SettingsPage() {
   const { data: config, mutate, error, isLoading } = useSWR("config", fetchConfig);
   const [draft, setDraft] = React.useState<AppConfigUpdate | null>(null);
+  const [envEntries, setEnvEntries] = React.useState<EnvEntry[]>([]);
+  const [oobHost, setOobHost] = React.useState("");
+  const [oobHttpUrl, setOobHttpUrl] = React.useState("");
+  const [oobDnsDomain, setOobDnsDomain] = React.useState("");
+  const nextEnvIdRef = React.useRef(0);
   const [saving, setSaving] = React.useState(false);
   const [backingUp, setBackingUp] = React.useState(false);
   const [pruning, setPruning] = React.useState(false);
   const [keepDays, setKeepDays] = React.useState("7");
+  const [section, setSection] = React.useState<"runtime" | "container" | "notify" | "system">("runtime");
   const { lang, setLang, t } = useLang();
   const { data: maintenance, mutate: mutateMaintenance } = useSWR(
     "maintenance",
@@ -118,18 +147,7 @@ export default function SettingsPage() {
   async function downloadBackup() {
     setBackingUp(true);
     try {
-      const response = await fetch("/api/cairn/system/backup");
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const blob = await response.blob();
-      const match = (response.headers.get("content-disposition") ?? "").match(
-        /filename="([^"]+)"/,
-      );
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = match?.[1] ?? `cairn-backup-${Date.now()}.db`;
-      anchor.click();
-      URL.revokeObjectURL(url);
+      await downloadFromApi("/api/cairn/system/backup", `cairn-backup-${Date.now()}.db`);
       toast.success(t("st.toast.backedUp"));
     } catch (err) {
       toast.error(t("st.toast.backupFailed"), {
@@ -153,6 +171,10 @@ export default function SettingsPage() {
         local: config.local ? { ...config.local } : null,
         common_env: { ...config.common_env },
       });
+      setEnvEntries(toEnvEntries(config.common_env));
+      setOobHost(config.common_env.CAIRN_OOB_HOST ?? "");
+      setOobHttpUrl(config.common_env.CAIRN_OOB_HTTP_URL ?? "");
+      setOobDnsDomain(config.common_env.CAIRN_OOB_DNS_DOMAIN ?? "");
     }
   }, [config, draft]);
 
@@ -185,9 +207,25 @@ export default function SettingsPage() {
   async function handleSave(event: React.FormEvent) {
     event.preventDefault();
     if (!draft) return;
+    const commonEnv: Record<string, string> = {};
+    for (const entry of envEntries) {
+      const trimmedKey = entry.key.trim();
+      if (!trimmedKey) continue;
+      if (Object.prototype.hasOwnProperty.call(commonEnv, trimmedKey)) {
+        toast.error(t("st.toast.saveFailed"), {
+          description: `Duplicate env key: ${trimmedKey}`,
+        });
+        return;
+      }
+      commonEnv[trimmedKey] = entry.value;
+    }
+    if (oobHost.trim()) commonEnv.CAIRN_OOB_HOST = oobHost.trim();
+    if (oobHttpUrl.trim()) commonEnv.CAIRN_OOB_HTTP_URL = oobHttpUrl.trim();
+    if (oobDnsDomain.trim()) commonEnv.CAIRN_OOB_DNS_DOMAIN = oobDnsDomain.trim();
     setSaving(true);
     try {
-      await updateConfig(draft);
+      await updateConfig({ ...draft, common_env: commonEnv });
+      setDraft((d) => (d ? { ...d, common_env: commonEnv } : d));
       toast.success(t("st.toast.saved"), {
         description: t("st.toast.saved.desc"),
       });
@@ -201,20 +239,48 @@ export default function SettingsPage() {
     }
   }
 
-  const envRows = Object.entries(draft.common_env);
-
   return (
-    <div className="animate-page-enter mx-auto max-w-6xl">
-      <h1 className="font-mono text-lg font-bold">{t("st.title")}</h1>
-      <p className="mt-1 text-sm text-muted-foreground">
-        {t("st.versionLine", {
-          v: config.config_version,
-          time: new Date(config.updated_at).toLocaleString(),
-        })}
-      </p>
+    <div className="animate-page-enter mx-auto max-w-5xl space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-mono text-lg font-bold tracking-tight">{t("st.title")}</h1>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {t("st.versionLine", {
+              v: config.config_version,
+              time: new Date(config.updated_at).toLocaleString(),
+            })}
+          </p>
+        </div>
+        <div className="inline-flex rounded-lg border border-border bg-muted/40 p-1">
+          {(
+            [
+              ["runtime", "调度与超时"],
+              ["container", "容器与网络"],
+              ["notify", "监控与通知"],
+              ["system", "系统与维护"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setSection(key)}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                section === key
+                  ? "bg-white/[0.1] text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
 
-      <form onSubmit={handleSave} className="mt-6 space-y-5">
-        <div className="grid items-start gap-5 xl:grid-cols-2">
+      <form
+        onSubmit={handleSave}
+        className={section === "runtime" || section === "container" ? "space-y-5" : "hidden"}
+      >
+        <div className={section === "runtime" ? "grid items-start gap-5 lg:grid-cols-2" : "hidden"}>
         <Card className="glass-card space-y-5 rounded-xl p-6">
           <div className="flex items-center justify-between">
             <h2 className="section-title font-mono text-sm font-semibold">{t("st.card.runtime")}</h2>
@@ -358,7 +424,9 @@ export default function SettingsPage() {
             />
           </div>
         </Card>
+        </div>
 
+        <div className={section === "container" ? "grid items-start gap-5 lg:grid-cols-2" : "hidden"}>
         <Card className="glass-card space-y-5 rounded-xl p-6">
           <div className="flex items-center justify-between">
             <h2 className="section-title font-mono text-sm font-semibold">{t("st.card.container")}</h2>
@@ -534,6 +602,48 @@ export default function SettingsPage() {
         <Card className="glass-card space-y-4 rounded-xl p-6">
           <div className="flex items-center justify-between">
             <div>
+              <h2 className="section-title font-mono text-sm font-semibold">{t("st.card.oob")}</h2>
+              <p className="mt-1 text-xs text-muted-foreground">{t("st.oob.desc")}</p>
+            </div>
+            <HotBadge />
+          </div>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="oob-host" className="text-xs">{t("st.oob.host")}</Label>
+              <Input
+                id="oob-host"
+                value={oobHost}
+                onChange={(e) => setOobHost(e.target.value)}
+                placeholder="1.2.3.4 或 1.2.3.4:4444"
+                className="font-mono text-xs"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="oob-http" className="text-xs">{t("st.oob.http")}</Label>
+              <Input
+                id="oob-http"
+                value={oobHttpUrl}
+                onChange={(e) => setOobHttpUrl(e.target.value)}
+                placeholder="https://xxxx.oast.fun"
+                className="font-mono text-xs"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="oob-dns" className="text-xs">{t("st.oob.dns")}</Label>
+              <Input
+                id="oob-dns"
+                value={oobDnsDomain}
+                onChange={(e) => setOobDnsDomain(e.target.value)}
+                placeholder="xxxx.dnslog.cn"
+                className="font-mono text-xs"
+              />
+            </div>
+          </div>
+        </Card>
+
+        <Card className="glass-card space-y-4 rounded-xl p-6">
+          <div className="flex items-center justify-between">
+            <div>
               <h2 className="section-title font-mono text-sm font-semibold">{t("st.card.env")}</h2>
               <p className="mt-1 text-xs text-muted-foreground">
                 {t("st.env.desc")}
@@ -541,31 +651,27 @@ export default function SettingsPage() {
             </div>
             <HotBadge />
           </div>
-          {envRows.map(([key, value], index) => (
-            <div key={index} className="flex items-center gap-2">
+          {envEntries.map((entry) => (
+            <div key={entry.id} className="flex items-center gap-2">
               <Input
-                value={key}
+                value={entry.key}
                 onChange={(e) => {
-                  const next = { ...draft.common_env };
-                  delete next[key];
-                  next[e.target.value] = value;
-                  setDraft((d) => (d ? { ...d, common_env: next } : d));
+                  const nextKey = e.target.value;
+                  setEnvEntries((rows) =>
+                    rows.map((r) => (r.id === entry.id ? { ...r, key: nextKey } : r))
+                  );
                 }}
                 placeholder="KEY"
                 className="flex-1 font-mono text-xs"
               />
               <Input
-                value={value}
-                onChange={(e) =>
-                  setDraft((d) =>
-                    d
-                      ? {
-                          ...d,
-                          common_env: { ...d.common_env, [key]: e.target.value },
-                        }
-                      : d
-                  )
-                }
+                value={entry.value}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setEnvEntries((rows) =>
+                    rows.map((r) => (r.id === entry.id ? { ...r, value: nextVal } : r))
+                  );
+                }}
                 placeholder="value"
                 className="flex-1 font-mono text-xs"
               />
@@ -573,11 +679,9 @@ export default function SettingsPage() {
                 type="button"
                 variant="ghost"
                 size="icon"
-                onClick={() => {
-                  const next = { ...draft.common_env };
-                  delete next[key];
-                  setDraft((d) => (d ? { ...d, common_env: next } : d));
-                }}
+                onClick={() =>
+                  setEnvEntries((rows) => rows.filter((r) => r.id !== entry.id))
+                }
               >
                 <Trash2 className="size-3.5 text-muted-foreground" />
               </Button>
@@ -587,17 +691,19 @@ export default function SettingsPage() {
             type="button"
             variant="outline"
             size="sm"
-            onClick={() =>
-              setDraft((d) =>
-                d ? { ...d, common_env: { ...d.common_env, "": "" } } : d
-              )
-            }
+            onClick={() => {
+              nextEnvIdRef.current += 1;
+              setEnvEntries((rows) => [
+                ...rows,
+                { id: `env-new-${nextEnvIdRef.current}`, key: "", value: "" },
+              ]);
+            }}
           >
             <Plus className="size-3.5" /> {t("st.env.add")}
           </Button>
         </Card>
 
-        <Card className="glass-card space-y-4 rounded-xl p-6">
+        <Card className="hidden">
           <h2 className="section-title font-mono text-sm font-semibold">{t("st.card.language")}</h2>
           <div className="space-y-2">
             <Select value={lang} onValueChange={(v) => setLang(v as Lang)}>
@@ -647,15 +753,49 @@ export default function SettingsPage() {
         </div>
       </form>
 
-      {/* WatchdogCard/KnowledgeCard 的输入框各自管理 state，必须留在主 form 之外：
+      {/* WatchdogCard 的输入框各自管理 state，必须留在主 form 之外：
           在 form 内的话按 Enter 会触发隐式提交，保存的是不含这些改动的主 draft，
           用户看到「已保存」toast 但卡片改动被静默丢弃。 */}
-      <div className="mt-5 grid items-start gap-5 xl:grid-cols-2">
+      <div className={section === "notify" ? "grid items-start gap-5 lg:grid-cols-2" : "hidden"}>
         <WatchdogCard />
-        <KnowledgeCard />
+        <Card className="glass-card flex flex-col justify-between gap-4 rounded-xl p-6">
+          <div>
+            <h2 className="section-title flex items-center gap-2 font-mono text-sm font-semibold">
+              <BookMarked className="size-4" /> {t("kb.manage.title")}
+            </h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+              {t("kb.settings.redirect")}
+            </p>
+          </div>
+          <div>
+            <Button asChild variant="outline" size="sm" className="font-mono text-xs">
+              <Link href="/knowledge">
+                {t("kb.settings.open")}
+                <ArrowUpRight className="size-3.5" />
+              </Link>
+            </Button>
+          </div>
+        </Card>
       </div>
 
-      <Card className="glass-card mt-5 flex flex-col gap-4 rounded-xl p-6">
+      <div className={section === "system" ? "space-y-5" : "hidden"}>
+        <Card className="glass-card space-y-4 rounded-xl p-6">
+          <h2 className="section-title font-mono text-sm font-semibold">{t("st.card.language")}</h2>
+          <div className="flex flex-wrap items-center gap-3">
+            <Select value={lang} onValueChange={(v) => setLang(v as Lang)}>
+              <SelectTrigger className="w-44 font-mono text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="zh">{t("st.lang.zh")}</SelectItem>
+                <SelectItem value="en">{t("st.lang.en")}</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">{t("st.language.desc")}</p>
+          </div>
+        </Card>
+
+      <Card className="glass-card flex flex-col gap-4 rounded-xl p-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h2 className="section-title font-mono text-sm font-semibold">{t("st.card.backup")}</h2>
@@ -715,6 +855,7 @@ export default function SettingsPage() {
           </div>
         </div>
       </Card>
+      </div>
     </div>
   );
 }

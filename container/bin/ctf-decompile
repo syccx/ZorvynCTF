@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Quick binary function listing & pseudocode/disassembly dump for CTF Reverse/Pwn.
+
+Supports optional Headless Ghidra full C export (cached to decompiled_<name>.c)
+when /opt/ghidra/support/analyzeHeadless is installed, with fast radare2 / objdump fallback.
+
+Usage:
+    ctf-decompile <binary> [function_name] [--ghidra | --fast]
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+MAX_OUTPUT = 6000
+GHIDRA_HEADLESS = Path(os.environ.get("GHIDRA_HEADLESS", "/opt/ghidra/support/analyzeHeadless"))
+GHIDRA_SCRIPT_DIR = Path("/usr/local/share/cairn")
+
+
+def run(cmd: list[str], timeout: int = 25) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout
+    except Exception as exc:  # noqa: BLE001
+        return 1, f"[error: {exc}]"
+
+
+def clip(text: str) -> str:
+    text = text.strip()
+    if len(text) > MAX_OUTPUT:
+        return text[:MAX_OUTPUT] + "\n... [truncated]"
+    return text
+
+
+def extract_c_function(source: str, func: str) -> str:
+    pattern = re.compile(
+        r"/\* === [^\n]*" + re.escape(func) + r"[^\n]* === \*/.*?(?=/\* === |\Z)",
+        re.DOTALL | re.IGNORECASE,
+    )
+    match = pattern.search(source)
+    return match.group(0).strip() if match else ""
+
+
+def try_ghidra(binary: Path, func: str) -> str | None:
+    if not GHIDRA_HEADLESS.is_file():
+        return None
+    script_file = GHIDRA_SCRIPT_DIR / "ghidra_export.py"
+    if not script_file.is_file():
+        script_file = Path(__file__).resolve().parent / "ghidra_export.py"
+    if not script_file.is_file():
+        return None
+
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", binary.name)
+    out_c = Path.cwd() / f"decompiled_{safe_stem}.c"
+    if not out_c.is_file() or out_c.stat().st_size == 0:
+        with tempfile.TemporaryDirectory(prefix="ghidra_proj_") as proj_dir:
+            code, _ = run(
+                [
+                    str(GHIDRA_HEADLESS),
+                    proj_dir,
+                    "ctf_proj",
+                    "-import",
+                    str(binary),
+                    "-scriptPath",
+                    str(script_file.parent),
+                    "-postScript",
+                    script_file.name,
+                    str(out_c),
+                    "-deleteProject",
+                ],
+                timeout=120,
+            )
+            if code != 0 or not out_c.is_file() or out_c.stat().st_size == 0:
+                return None
+
+    text = out_c.read_text(encoding="utf-8", errors="replace")
+    if func:
+        snippet = extract_c_function(text, func)
+        if snippet:
+            return f"=== {func} (Ghidra cached: {out_c}) ===\n" + clip(snippet)
+    headers = re.findall(r"/\* === ([^\n]+) === \*/", text)
+    summary = "\n".join(f"  - {h}" for h in headers[:80])
+    return (
+        f"=== Ghidra Decompiled C saved to: {out_c} ({len(headers)} functions) ===\n"
+        f"{summary}\n"
+        f"Tip: use `rg` on {out_c} or run `ctf-decompile {binary} <func_name>`."
+    )
+
+
+def main() -> int:
+    args = [a for a in sys.argv[1:] if a not in ("--ghidra", "--fast")]
+    force_ghidra = "--ghidra" in sys.argv[1:]
+    force_fast = "--fast" in sys.argv[1:]
+
+    if len(args) < 1:
+        print("Usage: ctf-decompile <binary> [function_name] [--ghidra | --fast]", file=sys.stderr)
+        return 2
+    binary = Path(args[0])
+    if not binary.is_file():
+        print(f"Binary not found: {binary}", file=sys.stderr)
+        return 1
+    func = args[1] if len(args) > 1 else ""
+
+    if not force_fast and (force_ghidra or GHIDRA_HEADLESS.is_file()):
+        ghidra_out = try_ghidra(binary, func)
+        if ghidra_out:
+            print(ghidra_out)
+            return 0
+        if force_ghidra:
+            print("Ghidra headless unavailable; falling back to radare2/objdump.", file=sys.stderr)
+
+    if shutil.which("r2"):
+        r2_base = ["r2", "-q", "-e", "scr.color=0", "-e", "log.quiet=true", "-e", "bin.relocs.apply=true"]
+        if not func:
+            code, out = run([*r2_base, "-c", "aaa; afl", str(binary)])
+            if code == 0 and out.strip():
+                print("=== Functions (radare2) ===")
+                print(clip(out))
+                return 0
+        else:
+            r2_cmd = f"aaa; s {func}; s sym.{func}; pdc; ?e ---DISASM---; pdf"
+            code, out = run([*r2_base, "-c", r2_cmd, str(binary)])
+            if code == 0 and out.strip():
+                print(f"=== {func} (radare2) ===")
+                print(clip(out))
+                return 0
+
+    if shutil.which("objdump"):
+        cmd = ["objdump", "-d", "-M", "intel"]
+        if func:
+            cmd.append(f"--disassemble={func}")
+        cmd.append(str(binary))
+        code, out = run(cmd)
+        if code == 0 and out.strip():
+            print(f"=== {func or 'disassembly'} (objdump) ===")
+            print(clip(out))
+            return 0
+
+    print("Neither Ghidra, radare2, nor objdump produced output.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,3 +1,9 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   cairn-server:
     build:
@@ -11,6 +17,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./datas/cairn/:/root/.local/share/cairn/
+    logging: *default-logging
     healthcheck:
       test:
         - "CMD"
@@ -28,41 +35,56 @@ services:
     build:
       context: ./web
       dockerfile: Dockerfile
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
     image: cairn-web
     container_name: cairn-web
     ports:
       - "127.0.0.1:3000:3000"
     environment:
       CAIRN_SERVER_URL: http://cairn-server:8000
+    logging: *default-logging
+    healthcheck:
+      test:
+        - "CMD"
+        - "node"
+        - "-e"
+        - "fetch('http://127.0.0.1:3000/api/cairn/projects').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
     depends_on:
       cairn-server:
         condition: service_healthy
     restart: unless-stopped
 
   cairn-dispatcher:
-    build:
-      context: .
-      dockerfile: Dockerfile
     image: cairn-app
     container_name: cairn-dispatcher
+    environment:
+      # 宿主机上 ./datas/cairn/attachments 的绝对路径，用于兄弟 Worker 容器 bind 挂载。
+      # Compose 启动前在 .env 中设置 CAIRN_HOST_ATTACHMENTS_DIR（例如 D:/CTF项目/ZorvynCTF/datas/cairn/attachments）。
+      CAIRN_HOST_ATTACHMENTS_DIR: ${CAIRN_HOST_ATTACHMENTS_DIR:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - ./datas/cairn/attachments:/root/.local/share/cairn/attachments
       # 可选：启动兜底配置（worker 在 UI 算力页配置后可删除此挂载）
       # - ./dispatch.yaml:/cairn/dispatch.yaml
+    logging: *default-logging
     depends_on:
       cairn-server:
         condition: service_healthy
-    # dispatcher 无 HTTP 端口，健康 = server 从容器内可达（server 挂了 dispatcher
-    # 每 tick 都会失败重试，这个检查把「半死」状态显式暴露给 docker ps）。
+    # 检查 dispatcher 自身向 server 上报的心跳状态（online=True），避免进程死锁仍报 healthy。
     healthcheck:
       test:
         - "CMD"
         - "python"
         - "-c"
-        - "import urllib.request; urllib.request.urlopen('http://cairn-server:8000/projects', timeout=5)"
+        - "import json, urllib.request; d=json.loads(urllib.request.urlopen('http://cairn-server:8000/config/dispatcher-status', timeout=5).read()); raise SystemExit(0 if d.get('online') else 1)"
       interval: 30s
       timeout: 10s
       retries: 5
-      start_period: 10s
+      start_period: 15s
     restart: unless-stopped
     command: ["uv", "run", "cairn", "dispatch", "--server", "http://cairn-server:8000"]

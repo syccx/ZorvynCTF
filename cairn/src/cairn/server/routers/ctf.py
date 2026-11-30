@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException
 
+from cairn.server import db
 from cairn.server.db import get_conn
 from cairn.server.models import (
+    BulkChallengeStatusRequest,
     Challenge,
     ChallengeFlag,
     ChallengeSummary,
@@ -58,6 +61,23 @@ _FLAG_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9_]{1,31}\{[^{}\n]{2,80}\}")
 _PLACEHOLDER_RE = re.compile(r"[.x×*…]+", re.IGNORECASE)
 
 
+def _compile_flag_regex(flag_prefix: str) -> re.Pattern[str]:
+    prefix = (flag_prefix or "").strip()
+    if not prefix:
+        return _FLAG_RE
+    if prefix.startswith("re:"):
+        raw_pattern = prefix[3:].strip()
+        if raw_pattern:
+            try:
+                return re.compile(raw_pattern)
+            except re.error:
+                return _FLAG_RE
+        return _FLAG_RE
+    if prefix.endswith("{"):
+        return re.compile(re.escape(prefix) + r"[^{}\n]{2,120}\}", re.IGNORECASE)
+    return re.compile(r"\b" + re.escape(prefix) + r"\{[^{}\n]{2,120}\}", re.IGNORECASE)
+
+
 def _mask_token(token: str) -> str:
     if not token:
         return ""
@@ -70,11 +90,14 @@ def _mask_token(token: str) -> str:
 
 
 def _platform_view(row) -> PlatformConfigView:
+    keys = row.keys()
     return PlatformConfigView(
         platform=row["platform_type"] or "none",
         base_url=row["platform_url"] or "",
         token_masked=_mask_token(row["platform_token"] or ""),
         auto_submit=bool(row["platform_auto_submit"]),
+        auto_sync_minutes=int(row["platform_auto_sync_minutes"] or 0) if "platform_auto_sync_minutes" in keys else 0,
+        last_sync_at=row["platform_last_sync_at"] if "platform_last_sync_at" in keys else None,
     )
 
 
@@ -122,7 +145,8 @@ def update_platform_config(competition_id: str, body: PlatformConfigRequest):
         conn.execute(
             """
             UPDATE competitions
-            SET platform_type = ?, platform_url = ?, platform_token = ?, platform_auto_submit = ?
+            SET platform_type = ?, platform_url = ?, platform_token = ?,
+                platform_auto_submit = ?, platform_auto_sync_minutes = ?
             WHERE id = ?
             """,
             (
@@ -130,6 +154,7 @@ def update_platform_config(competition_id: str, body: PlatformConfigRequest):
                 base_url,
                 token,
                 1 if body.auto_submit and body.platform != "none" else 0,
+                body.auto_sync_minutes if body.platform != "none" else 0,
                 competition_id,
             ),
         )
@@ -161,6 +186,7 @@ def list_competitions():
                 id=row["id"],
                 name=row["name"],
                 notes=row["notes"],
+                flag_prefix=row["flag_prefix"] if "flag_prefix" in row.keys() else "",
                 created_at=row["created_at"],
                 challenge_count=row["challenge_count"],
                 solved_count=row["solved_count"],
@@ -174,9 +200,10 @@ def create_competition(body: CreateCompetitionRequest):
     with get_conn() as conn:
         competition_id = next_competition_id(conn)
         now = utcnow()
+        flag_prefix = body.flag_prefix.strip()
         conn.execute(
-            "INSERT INTO competitions (id, name, notes, created_at) VALUES (?, ?, ?, ?)",
-            (competition_id, body.name, body.notes, now),
+            "INSERT INTO competitions (id, name, notes, flag_prefix, created_at) VALUES (?, ?, ?, ?, ?)",
+            (competition_id, body.name, body.notes, flag_prefix, now),
         )
         record_event(
             conn,
@@ -184,7 +211,11 @@ def create_competition(body: CreateCompetitionRequest):
             payload={"competition_id": competition_id, "name": body.name},
         )
         return Competition(
-            id=competition_id, name=body.name, notes=body.notes, created_at=now
+            id=competition_id,
+            name=body.name,
+            notes=body.notes,
+            flag_prefix=flag_prefix,
+            created_at=now,
         )
 
 
@@ -197,9 +228,14 @@ def update_competition(competition_id: str, body: UpdateCompetitionRequest):
         ).fetchone()
         name = body.name if body.name is not None else row["name"]
         notes = body.notes if body.notes is not None else row["notes"]
+        flag_prefix = (
+            body.flag_prefix.strip()
+            if body.flag_prefix is not None
+            else (row["flag_prefix"] if "flag_prefix" in row.keys() else "")
+        )
         conn.execute(
-            "UPDATE competitions SET name = ?, notes = ? WHERE id = ?",
-            (name, notes, competition_id),
+            "UPDATE competitions SET name = ?, notes = ?, flag_prefix = ? WHERE id = ?",
+            (name, notes, flag_prefix, competition_id),
         )
         record_event(
             conn,
@@ -237,9 +273,21 @@ def delete_competition(competition_id: str):
             """,
             (competition_id,),
         ).fetchall()
-        for row in project_rows:
-            conn.execute("DELETE FROM projects WHERE id = ?", (row["project_id"],))
+        project_ids = [row["project_id"] for row in project_rows]
+        for pid in project_ids:
+            conn.execute("DELETE FROM projects WHERE id = ?", (pid,))
         conn.execute("DELETE FROM competitions WHERE id = ?", (competition_id,))
+    for pid in project_ids:
+        _cleanup_project_attachments(pid)
+
+
+def _cleanup_project_attachments(project_id: str | None) -> None:
+    if not project_id:
+        return
+    try:
+        shutil.rmtree(db.attachments_dir_for(project_id), ignore_errors=True)
+    except Exception:  # noqa: BLE001 — 磁盘清理失败绝不影响删题响应
+        LOG.warning("failed to remove attachment dir for project=%s", project_id, exc_info=True)
 
 
 # --------------------------------------------------------------------- challenges
@@ -248,7 +296,7 @@ def delete_competition(competition_id: str):
 # challenge read goes through this so the card wall never needs a second request.
 _CHALLENGE_SELECT = """
     SELECT c.id, c.competition_id, c.project_id, c.title, c.category, c.difficulty,
-           c.points, c.description, c.env_url, c.goal_text, c.solved_at,
+           c.points, c.priority, c.description, c.env_url, c.goal_text, c.solved_at,
            c.created_at, c.updated_at,
            p.status AS project_status,
            p.bootstrap_enabled AS project_bootstrap_enabled,
@@ -281,10 +329,17 @@ def _assemble_origin(body: CreateChallengeRequest) -> str:
     return "\n".join(lines)
 
 
-def _assemble_goal(body: CreateChallengeRequest) -> str:
-    if body.goal_text.strip():
-        return body.goal_text.strip()
-    return "解决这道 CTF 题目，拿到 flag 并回报验证。"
+def _assemble_goal(body: CreateChallengeRequest, flag_prefix: str = "") -> str:
+    base = (
+        body.goal_text.strip()
+        if body.goal_text.strip()
+        else "解决这道 CTF 题目，拿到 flag 并回报验证。"
+    )
+    prefix = (flag_prefix or "").strip()
+    if prefix:
+        sample = prefix if prefix.startswith("re:") else (f"{prefix}...}}" if prefix.endswith("{") else f"{prefix}{{...}}")
+        return f"{base}\n本场赛事 Flag 格式参考：{sample}"
+    return base
 
 
 def _get_competition_or_404(conn, competition_id: str):
@@ -316,6 +371,7 @@ def _challenge_from_row(row) -> ChallengeSummary:
             created_at=row["project_created_at"],
             reason=project_reason_from_row(row),
             category=row["category"],
+            priority=row["priority"] or 0,
             fact_count=row["fact_count"] or 0,
             intent_count=row["intent_count"] or 0,
             working_intent_count=row["working_intent_count"] or 0,
@@ -336,6 +392,7 @@ def _challenge_from_row(row) -> ChallengeSummary:
         category=row["category"],
         difficulty=row["difficulty"],
         points=row["points"],
+        priority=row["priority"] or 0,
         description=row["description"],
         env_url=row["env_url"],
         goal_text=row["goal_text"],
@@ -349,6 +406,39 @@ def _challenge_from_row(row) -> ChallengeSummary:
     )
 
 
+@router.get("/challenges/flag-candidates")
+def list_all_flag_candidates(competition_id: str | None = None):
+    """Batch scan active/unsolved challenges for flag-shaped candidates in one request.
+
+    Eliminates the frontend N+1 request storm (30-50 concurrent calls per competition).
+    Returns { challenge_id: [candidate, ...] } only for challenges that have >=1 candidate.
+    """
+    with get_conn() as conn:
+        query = (
+            "SELECT c.id, c.project_id, c.updated_at, COALESCE(comp.flag_prefix, '') AS flag_prefix "
+            "FROM challenges c "
+            "LEFT JOIN competitions comp ON comp.id = c.competition_id "
+            "WHERE c.solved_at IS NULL AND c.project_id IS NOT NULL"
+        )
+        params: tuple = ()
+        if competition_id is not None:
+            query += " AND c.competition_id = ?"
+            params = (competition_id,)
+        challenges = conn.execute(query, params).fetchall()
+        result: dict[str, list[dict]] = {}
+        for ch in challenges:
+            found = _scan_challenge_flag_candidates(
+                conn,
+                ch["id"],
+                ch["project_id"],
+                ch["updated_at"],
+                flag_prefix=ch["flag_prefix"],
+            )
+            if found:
+                result[ch["id"]] = found
+        return result
+
+
 @router.get("/challenges", response_model=list[ChallengeSummary])
 def list_challenges(competition_id: str | None = None):
     with get_conn() as conn:
@@ -358,15 +448,63 @@ def list_challenges(competition_id: str | None = None):
             _get_competition_or_404(conn, competition_id)
             query += " WHERE c.competition_id = ?"
             params = (competition_id,)
-        query += " ORDER BY c.created_at"
+        query += " ORDER BY c.priority DESC, c.created_at"
         rows = conn.execute(query, params).fetchall()
         return [_challenge_from_row(row) for row in rows]
+
+
+@router.put("/competitions/{competition_id}/challenges/status")
+def bulk_update_competition_challenges_status(
+    competition_id: str, body: BulkChallengeStatusRequest
+):
+    """批量启停某场赛事下未解题目的底层项目（可选按 challenge_ids 精确限定范围）。"""
+    with get_conn() as conn:
+        _get_competition_or_404(conn, competition_id)
+        query = """
+            SELECT c.id AS challenge_id, c.project_id, p.status AS project_status
+            FROM challenges c
+            JOIN projects p ON p.id = c.project_id
+            WHERE c.competition_id = ?
+              AND c.solved_at IS NULL
+              AND p.status IN ('active', 'stopped')
+              AND p.status != ?
+        """
+        params: list[object] = [competition_id, body.status]
+        if body.challenge_ids is not None:
+            cleaned = [cid.strip() for cid in body.challenge_ids if cid and cid.strip()]
+            if not cleaned:
+                return {"updated": 0, "status": body.status}
+            placeholders = ", ".join("?" for _ in cleaned)
+            query += f" AND c.id IN ({placeholders})"
+            params.extend(cleaned)
+        rows = conn.execute(query, params).fetchall()
+        now = utcnow()
+        updated = 0
+        for row in rows:
+            conn.execute(
+                "UPDATE projects SET status = ? WHERE id = ?",
+                (body.status, row["project_id"]),
+            )
+            conn.execute(
+                "UPDATE challenges SET updated_at = ? WHERE id = ?",
+                (now, row["challenge_id"]),
+            )
+            record_event(
+                conn,
+                "project.status",
+                project_id=row["project_id"],
+                challenge_id=row["challenge_id"],
+                payload={"status": body.status, "bulk": True},
+            )
+            updated += 1
+        return {"updated": updated, "status": body.status}
 
 
 @router.post("/challenges", response_model=ChallengeSummary, status_code=201)
 def create_challenge(body: CreateChallengeRequest):
     with get_conn() as conn:
-        _get_competition_or_404(conn, body.competition_id)
+        comp = _get_competition_or_404(conn, body.competition_id)
+        flag_prefix = comp["flag_prefix"] if "flag_prefix" in comp.keys() else ""
         now = utcnow()
         project_id = next_project_id(conn)
         challenge_id = next_challenge_id(conn)
@@ -375,8 +513,11 @@ def create_challenge(body: CreateChallengeRequest):
         # can never observe a challenge without its graph, or vice versa.
         # category 冗余写入 project：M6 分类路由让 dispatcher 按分类选 worker 和注入技法。
         conn.execute(
-            "INSERT INTO projects (id, title, status, bootstrap_enabled, category, created_at) VALUES (?, ?, 'active', 1, ?, ?)",
-            (project_id, body.title, body.category, now),
+            """
+            INSERT INTO projects (id, title, status, bootstrap_enabled, category, priority, created_at)
+            VALUES (?, ?, ?, 1, ?, ?, ?)
+            """,
+            (project_id, body.title, body.initial_status, body.category, body.priority, now),
         )
         conn.execute(
             "INSERT INTO facts (id, project_id, description) VALUES ('origin', ?, ?)",
@@ -384,7 +525,7 @@ def create_challenge(body: CreateChallengeRequest):
         )
         conn.execute(
             "INSERT INTO facts (id, project_id, description) VALUES ('goal', ?, ?)",
-            (project_id, _assemble_goal(body)),
+            (project_id, _assemble_goal(body, flag_prefix=flag_prefix)),
         )
         if body.hints:
             for hint in body.hints:
@@ -395,9 +536,9 @@ def create_challenge(body: CreateChallengeRequest):
         conn.execute(
             """
             INSERT INTO challenges (id, competition_id, project_id, title, category,
-                                    difficulty, points, description, env_url, goal_text,
+                                    difficulty, points, priority, description, env_url, goal_text,
                                     created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 challenge_id,
@@ -407,6 +548,7 @@ def create_challenge(body: CreateChallengeRequest):
                 body.category,
                 body.difficulty,
                 body.points,
+                body.priority,
                 body.description,
                 body.env_url,
                 body.goal_text,
@@ -445,7 +587,7 @@ def update_challenge(challenge_id: str, body: UpdateChallengeRequest):
         now = utcnow()
 
         fields: dict[str, object] = {}
-        for key in ("title", "category", "difficulty", "points"):
+        for key in ("title", "category", "difficulty", "points", "priority"):
             value = getattr(body, key)
             if value is not None:
                 fields[key] = value
@@ -460,11 +602,16 @@ def update_challenge(challenge_id: str, body: UpdateChallengeRequest):
             (*fields.values(), now, challenge_id),
         )
 
-        # 分类也冗余在 project 上（dispatcher 按它选 worker/注入技法），改动要同步。
+        # 分类和优先级也冗余在 project 上（dispatcher 按它们选 worker 和调度顺序），改动要同步。
         if "category" in fields and row["project_id"] is not None and fields["category"] != row["category"]:
             conn.execute(
                 "UPDATE projects SET category = ? WHERE id = ?",
                 (fields["category"], row["project_id"]),
+            )
+        if "priority" in fields and row["project_id"] is not None and fields["priority"] != row["priority"]:
+            conn.execute(
+                "UPDATE projects SET priority = ? WHERE id = ?",
+                (fields["priority"], row["project_id"]),
             )
 
         # Facts are immutable in Cairn, so text edits reach the agents as hints.
@@ -513,6 +660,12 @@ def update_challenge(challenge_id: str, body: UpdateChallengeRequest):
 def delete_challenge(challenge_id: str):
     with get_conn() as conn:
         row = _get_challenge_or_404(conn, challenge_id)
+        unsolved = row["solved_at"] is None
+        failure_snapshot = None
+        if unsolved and row["project_id"] is not None:
+            from cairn.server.knowledge import capture_failure_context
+
+            failure_snapshot = capture_failure_context(conn, challenge_id)
         record_event(
             conn,
             "challenge.deleted",
@@ -520,18 +673,40 @@ def delete_challenge(challenge_id: str):
             payload={"title": row["title"], "project_id": row["project_id"]},
         )
         conn.execute("DELETE FROM challenges WHERE id = ?", (challenge_id,))
-        if row["project_id"] is not None:
-            project_id = row["project_id"]
+        deleted_project_id = row["project_id"]
+        if deleted_project_id is not None:
             # 级联清理：请 dispatcher 强删该项目的派发容器。删题只删库行的话，
             # 正在跑的容器会无人过问到自然结束（心跳 404 只记日志不终止），
             # 白占 worker 槽位（真实事故：两个僵尸容器占掉 magpie 4 槽中 2 槽）。
             record_event(
                 conn,
                 "container.cleanup_requested",
-                project_id=project_id,
+                project_id=deleted_project_id,
                 payload={"reason": "challenge_deleted"},
             )
-            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            conn.execute("DELETE FROM projects WHERE id = ?", (deleted_project_id,))
+    _cleanup_project_attachments(deleted_project_id)
+    if failure_snapshot is not None:
+        # The challenge FK is gone by the time the async distillation stores a card.
+        failure_snapshot["source_challenge_id"] = None
+    # 未解出就删题 = 用户判定放弃。攻坚记录（facts/intents）刚随级联删除消失
+    # 了一半（projects 行删了但 facts 表还在），趁现在后台提炼一张避坑卡——
+    # 失败经验与解出经验同池注入（2026-11-19 失败复盘改造）。
+    if failure_snapshot is not None:
+        import threading
+
+        threading.Thread(
+            target=_distill_failure_card_safe,
+            args=(challenge_id, failure_snapshot),
+            daemon=True,
+            name=f"failure-distill-{challenge_id}",
+        ).start()
+
+
+def _distill_failure_card_safe(challenge_id: str, snapshot: dict | None = None) -> None:
+    from cairn.server.knowledge import distill_failure_card
+
+    distill_failure_card(challenge_id, snapshot=snapshot)
 
 
 @router.post("/challenges/{challenge_id}/container/cleanup", status_code=202)
@@ -574,6 +749,22 @@ def update_challenge_status(challenge_id: str, body: UpdateChallengeStatusReques
             challenge_id=challenge_id,
             payload={"to": body.status},
         )
+    # 停摆且未解出 = 一次失败的攻坚：后台提炼避坑卡（失败复盘改造）。
+    # 重开不触发（restart 走的是 reopen 路径）；completed 未解出不可能。
+    if (
+        body.status == "stopped"
+        and row["solved_at"] is None
+        and row["project_status"] != "stopped"
+    ):
+        import threading
+
+        threading.Thread(
+            target=_distill_failure_card_safe,
+            args=(challenge_id,),
+            daemon=True,
+            name=f"failure-distill-{challenge_id}",
+        ).start()
+    with get_conn() as conn:
         return _challenge_from_row(_get_challenge_or_404(conn, challenge_id))
 
 
@@ -631,19 +822,27 @@ def _latest_fact_ids(project_id: str) -> list[str]:
         return [row["id"]] if row is not None else ["origin"]
 
 
-@router.post("/challenges/{challenge_id}/flags", response_model=ChallengeFlag, status_code=201)
-def create_challenge_flag(challenge_id: str, body: CreateChallengeFlagRequest):
+def _record_flag_and_apply_side_effects(
+    challenge_id: str,
+    flag: str,
+    result: str,
+    *,
+    source: str,
+    note: str,
+    background_tasks: BackgroundTasks,
+    trigger_auto_submit: bool,
+) -> ChallengeFlag:
     with get_conn() as conn:
         row = _get_challenge_or_404(conn, challenge_id)
         now = utcnow()
         cursor = conn.execute(
             """
             INSERT INTO challenge_flags (challenge_id, flag, result, source, note, created_at)
-            VALUES (?, ?, ?, 'manual', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (challenge_id, body.flag, body.result, body.note, now),
+            (challenge_id, flag, result, source, note, now),
         )
-        if body.result == "correct" and row["solved_at"] is None:
+        if result == "correct" and row["solved_at"] is None:
             conn.execute(
                 "UPDATE challenges SET solved_at = ?, updated_at = ? WHERE id = ?",
                 (now, now, challenge_id),
@@ -651,13 +850,13 @@ def create_challenge_flag(challenge_id: str, body: CreateChallengeFlagRequest):
         # wrong flag 反馈必须进黑板：agent 不知道平台判错就会抱着假 flag 冲 goal
         # （真实事故 2026-11-11 秘笈壹·飞九宫：agent 解出 decoy flag 宣告完成，
         # 用户提交判 wrong 后项目已 completed，全场停摆且 agent 毫不知情）。
-        if body.result == "wrong" and row["project_id"] is not None:
+        if result == "wrong" and row["project_id"] is not None:
             conn.execute(
                 "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
                 (
                     next_hint_id(conn, row["project_id"]),
                     row["project_id"],
-                    f"[操作员反馈] 平台已判定 flag {body.flag} 为错误答案，不要再次提交或把它当作最终结论。"
+                    f"[操作员反馈] 平台已判定 flag {flag} 为错误答案，不要再次提交或把它当作最终结论。"
                     "已解出的结果若与它同源（同一解码/解密路径），说明那条路通向的是诱饵（decoy），"
                     "需要换方向或对该结果做进一步变换。",
                     now,
@@ -675,7 +874,7 @@ def create_challenge_flag(challenge_id: str, body: CreateChallengeFlagRequest):
             "challenge.flag_recorded",
             project_id=row["project_id"],
             challenge_id=challenge_id,
-            payload={"flag_id": cursor.lastrowid, "result": body.result, "flag": body.flag, "title": row["title"]},
+            payload={"flag_id": cursor.lastrowid, "result": result, "flag": flag, "title": row["title"]},
         )
         flag_row = conn.execute(
             "SELECT * FROM challenge_flags WHERE id = ?", (cursor.lastrowid,)
@@ -686,13 +885,13 @@ def create_challenge_flag(challenge_id: str, body: CreateChallengeFlagRequest):
     # A confirmed flag means the agents are done: complete the project so the
     # dispatcher stops spending workers on it. Best-effort — the project may
     # have raced to completed/stopped on its own.
-    if body.result == "correct" and project_id is not None and project_status == "active":
+    if result == "correct" and project_id is not None and project_status == "active":
         try:
             complete_project(
                 project_id,
                 CompleteRequest(
                     from_=_latest_fact_ids(project_id),
-                    description=f"Flag verified as correct: {body.flag}",
+                    description=f"Flag verified as correct: {flag}",
                     worker="human",
                 ),
             )
@@ -702,7 +901,7 @@ def create_challenge_flag(challenge_id: str, body: CreateChallengeFlagRequest):
     # 反向场景：agent 抱着假 flag 抢先宣告 goal → project completed，但平台判 wrong。
     # 此时复活项目（completed→active、goal 结论作废），配合上面的 wrong-flag hint
     # 让 agent 带着反馈继续；否则项目永远停在 completed，用户「再怎么等都没动静」。
-    if body.result == "wrong" and project_id is not None and project_status == "completed":
+    if result == "wrong" and project_id is not None and project_status == "completed":
         with get_conn() as conn2:
             reopened = conn2.execute(
                 "UPDATE projects SET status = 'active' WHERE id = ? AND status = 'completed'",
@@ -727,18 +926,36 @@ def create_challenge_flag(challenge_id: str, body: CreateChallengeFlagRequest):
                     "project reopened after wrong flag project=%s challenge=%s flag=%s",
                     project_id,
                     challenge_id,
-                    body.flag,
+                    flag,
                 )
     # 自动生成攻略：flag 确认后后台起草 WP，前端轮询 /writeup 展示。
-    if body.result == "correct":
+    if result == "correct":
         try:
             from cairn.server import writeup as writeup_service
 
             writeup_service.start_generation(challenge_id)
         except Exception:  # noqa: BLE001 — must never break flag recording
             LOG.exception("failed to queue auto writeup for %s", challenge_id)
-        _maybe_auto_submit(challenge_id, body.flag)
+        if trigger_auto_submit:
+            background_tasks.add_task(_maybe_auto_submit, challenge_id, flag)
     return ChallengeFlag(**dict(flag_row))
+
+
+@router.post("/challenges/{challenge_id}/flags", response_model=ChallengeFlag, status_code=201)
+def create_challenge_flag(
+    challenge_id: str,
+    body: CreateChallengeFlagRequest,
+    background_tasks: BackgroundTasks,
+):
+    return _record_flag_and_apply_side_effects(
+        challenge_id,
+        body.flag,
+        body.result,
+        source="manual",
+        note=body.note,
+        background_tasks=background_tasks,
+        trigger_auto_submit=True,
+    )
 
 
 # ------------------------------------------------------------------ 平台 flag 回传
@@ -795,25 +1012,34 @@ def _maybe_auto_submit(challenge_id: str, flag: str) -> None:
             )
     except Exception as exc:  # noqa: BLE001 — 回传失败绝不阻断 flag 记录
         LOG.warning("auto submit to platform failed for %s: %s", challenge_id, exc)
-        with get_conn() as conn:
-            ch = conn.execute(
-                "SELECT project_id, title FROM challenges WHERE id = ?", (challenge_id,)
-            ).fetchone()
-            if ch is not None:
-                record_event(
-                    conn,
-                    "platform.submitted",
-                    project_id=ch["project_id"],
-                    challenge_id=challenge_id,
-                    payload={"ok": False, "error": str(exc)[:200], "title": ch["title"], "auto": True},
-                )
+        try:
+            with get_conn() as conn:
+                ch = conn.execute(
+                    "SELECT project_id, title FROM challenges WHERE id = ?", (challenge_id,)
+                ).fetchone()
+                if ch is not None:
+                    record_event(
+                        conn,
+                        "platform.submitted",
+                        project_id=ch["project_id"],
+                        challenge_id=challenge_id,
+                        payload={"ok": False, "error": str(exc)[:200], "title": ch["title"], "auto": True},
+                    )
+        except Exception:  # noqa: BLE001
+            LOG.warning("failed to record auto-submit failure event for %s", challenge_id, exc_info=True)
 
 
 @router.post("/challenges/{challenge_id}/platform/submit")
-def submit_flag_to_platform(challenge_id: str, body: PlatformSubmitRequest | None = None):
+def submit_flag_to_platform(
+    challenge_id: str,
+    background_tasks: BackgroundTasks,
+    body: PlatformSubmitRequest | None = None,
+):
     """把一道题的 flag 手动提交到绑定的 CTF 平台。
 
     body.flag 缺省时用最新一条已验证正确的本地记录；提交结果落 platform.submitted 事件。
+    当 sync_local=True（默认）时，根据平台明确返回结果（correct / already_solved / incorrect / wrong）
+    自动同步本地 challenge_flags 状态并触发停题/写 WP 或 decoy 反馈。
     """
     with get_conn() as conn:
         row = _get_challenge_or_404(conn, challenge_id)
@@ -858,10 +1084,105 @@ def submit_flag_to_platform(challenge_id: str, body: PlatformSubmitRequest | Non
                 "auto": False,
             },
         )
-    return result
+
+    sync_local = body.sync_local if body is not None else True
+    synced_result: str | None = None
+    if sync_local:
+        status_lower = str(result.get("status", "")).strip().lower()
+        target_result: str | None = None
+        if result.get("ok") is True or status_lower == "already_solved":
+            target_result = "correct"
+        elif result.get("ok") is False and status_lower in ("incorrect", "wrong"):
+            target_result = "wrong"
+        if target_result is not None:
+            with get_conn() as conn:
+                existing = conn.execute(
+                    """
+                    SELECT id FROM challenge_flags
+                    WHERE challenge_id = ? AND flag = ? AND result = ?
+                    LIMIT 1
+                    """,
+                    (challenge_id, flag, target_result),
+                ).fetchone()
+            if existing is None:
+                _record_flag_and_apply_side_effects(
+                    challenge_id,
+                    flag,
+                    target_result,
+                    source="platform",
+                    note=str(result.get("detail") or f"platform:{platform}:{status_lower or target_result}"),
+                    background_tasks=background_tasks,
+                    trigger_auto_submit=False,
+                )
+            synced_result = target_result
+
+    return {**result, "synced_result": synced_result}
 
 
 # ------------------------------------------------------------------ flag 捕获
+
+
+def _scan_challenge_flag_candidates(
+    conn,
+    challenge_id: str,
+    project_id: str | None,
+    fallback_ts: str,
+    flag_prefix: str = "",
+) -> list[dict]:
+    recorded = {
+        entry["flag"]
+        for entry in conn.execute(
+            "SELECT flag FROM challenge_flags WHERE challenge_id = ?",
+            (challenge_id,),
+        )
+    }
+    pattern = _compile_flag_regex(flag_prefix)
+    candidates: dict[str, dict] = {}
+
+    def _scan(text: str, source: str, found_at: str) -> None:
+        for raw_match in pattern.findall(text or ""):
+            match = raw_match if isinstance(raw_match, str) else raw_match[0]
+            if not match:
+                continue
+            if "{" in match and match.endswith("}"):
+                inner = match[match.index("{") + 1 : -1]
+                if not inner.strip() or _PLACEHOLDER_RE.fullmatch(inner):
+                    continue
+            if match in recorded or match in candidates:
+                continue
+            candidates[match] = {"flag": match, "source": source, "found_at": found_at}
+
+    if project_id:
+        output_rows = conn.execute(
+            """
+            SELECT payload, created_at FROM events
+            WHERE project_id = ? AND kind = 'task.output'
+            ORDER BY id DESC LIMIT 2000
+            """,
+            (project_id,),
+        ).fetchall()
+        for entry in output_rows:
+            try:
+                payload = json.loads(entry["payload"])
+            except json.JSONDecodeError:
+                continue
+            _scan(str(payload.get("text", "")), "agent 输出", entry["created_at"])
+
+        fact_rows = conn.execute(
+            "SELECT description FROM facts WHERE project_id = ? ORDER BY rowid DESC",
+            (project_id,),
+        ).fetchall()
+        for entry in fact_rows:
+            _scan(entry["description"], "攻击图事实", fallback_ts)
+
+        intent_rows = conn.execute(
+            "SELECT description FROM intents WHERE project_id = ? ORDER BY rowid DESC",
+            (project_id,),
+        ).fetchall()
+        for entry in intent_rows:
+            _scan(entry["description"], "攻击图事实", fallback_ts)
+
+    return list(candidates.values())[:6]
 
 
 @router.get("/challenges/{challenge_id}/flag-candidates")
@@ -874,54 +1195,15 @@ def list_flag_candidates(challenge_id: str):
     """
     with get_conn() as conn:
         row = _get_challenge_or_404(conn, challenge_id)
-        recorded = {
-            entry["flag"]
-            for entry in conn.execute(
-                "SELECT flag FROM challenge_flags WHERE challenge_id = ?",
-                (challenge_id,),
-            )
-        }
-        candidates: dict[str, dict] = {}
-        project_id = row["project_id"]
-
-        def _scan(text: str, source: str, found_at: str) -> None:
-            for match in _FLAG_RE.findall(text or ""):
-                inner = match[match.index("{") + 1 : -1]
-                if not inner.strip() or _PLACEHOLDER_RE.fullmatch(inner):
-                    continue
-                if match in recorded or match in candidates:
-                    continue
-                candidates[match] = {"flag": match, "source": source, "found_at": found_at}
-
-        if project_id:
-            output_rows = conn.execute(
-                """
-                SELECT payload, created_at FROM events
-                WHERE project_id = ? AND kind = 'task.output'
-                ORDER BY id DESC LIMIT 2000
-                """,
-                (project_id,),
-            ).fetchall()
-            for entry in output_rows:
-                try:
-                    payload = json.loads(entry["payload"])
-                except json.JSONDecodeError:
-                    continue
-                _scan(str(payload.get("text", "")), "agent 输出", entry["created_at"])
-
-            fact_rows = conn.execute(
-                "SELECT description FROM facts WHERE project_id = ? ORDER BY rowid DESC",
-                (project_id,),
-            ).fetchall()
-            for entry in fact_rows:
-                _scan(entry["description"], "攻击图事实", row["updated_at"])
-
-            # /complete 的收尾描述落在 intents（如 "Flag verified as correct: ..."），一并扫。
-            intent_rows = conn.execute(
-                "SELECT description FROM intents WHERE project_id = ? ORDER BY rowid DESC",
-                (project_id,),
-            ).fetchall()
-            for entry in intent_rows:
-                _scan(entry["description"], "攻击图事实", row["updated_at"])
-
-        return list(candidates.values())[:6]
+        comp_row = conn.execute(
+            "SELECT flag_prefix FROM competitions WHERE id = ?",
+            (row["competition_id"],),
+        ).fetchone()
+        flag_prefix = comp_row["flag_prefix"] if comp_row is not None else ""
+        return _scan_challenge_flag_candidates(
+            conn,
+            challenge_id,
+            row["project_id"],
+            row["updated_at"],
+            flag_prefix=flag_prefix,
+        )

@@ -316,6 +316,104 @@ def create_worker(body: WorkerUpsertRequest):
         return _worker_out(row)
 
 
+@router.get("/config/workers/runtime")
+def list_workers_runtime():
+    """Return live slot usage, active tasks, cooldown state, and failure streaks per worker."""
+    now_epoch = time.time()
+    with get_conn() as conn:
+        worker_rows = _get_worker_rows(conn, enabled_only=False)
+        intent_rows = conn.execute(
+            """
+            SELECT i.worker, i.project_id, i.id AS intent_id, p.title
+            FROM intents i
+            JOIN projects p ON p.id = i.project_id
+            WHERE i.concluded_at IS NULL
+              AND i.to_fact_id IS NULL
+              AND i.worker IS NOT NULL
+              AND p.status = 'active'
+            """
+        ).fetchall()
+        reason_rows = conn.execute(
+            """
+            SELECT id AS project_id, title, reason_worker AS worker
+            FROM projects
+            WHERE reason_worker IS NOT NULL
+              AND status = 'active'
+            """
+        ).fetchall()
+        retry_rows = conn.execute(
+            """
+            SELECT state_type, state_key, failure_count, retry_after
+            FROM dispatcher_retry_state
+            WHERE state_type IN ('worker_unhealthy', 'worker_quota_error', 'failure_streak')
+            """
+        ).fetchall()
+
+    active_by_worker: dict[str, list[dict]] = {}
+    for row in intent_rows:
+        active_by_worker.setdefault(row["worker"], []).append(
+            {
+                "project_id": row["project_id"],
+                "title": row["title"],
+                "task_type": "explore",
+                "intent_id": row["intent_id"],
+            }
+        )
+    for row in reason_rows:
+        active_by_worker.setdefault(row["worker"], []).append(
+            {
+                "project_id": row["project_id"],
+                "title": row["title"],
+                "task_type": "reason",
+            }
+        )
+
+    health_by_worker: dict[str, tuple[str, int]] = {}
+    streak_by_worker: dict[str, int] = {}
+    for row in retry_rows:
+        try:
+            key = json.loads(row["state_key"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(key, list) or len(key) != 1 or not isinstance(key[0], str):
+            continue
+        worker_name = key[0]
+        state_type = row["state_type"]
+        if state_type == "failure_streak":
+            streak_by_worker[worker_name] = int(row["failure_count"] or 0)
+            continue
+        remaining = max(0, int(float(row["retry_after"] or 0.0) - now_epoch))
+        if remaining <= 0:
+            continue
+        prev_health, prev_rem = health_by_worker.get(worker_name, ("healthy", 0))
+        if state_type == "worker_quota_error":
+            health_by_worker[worker_name] = ("quota_error", max(remaining, prev_rem))
+        elif state_type == "worker_unhealthy" and prev_health != "quota_error":
+            health_by_worker[worker_name] = ("unhealthy", max(remaining, prev_rem))
+
+    items = []
+    for row in worker_rows:
+        name = row["name"]
+        active_tasks = active_by_worker.get(name, [])
+        health, cooldown = health_by_worker.get(name, ("healthy", 0))
+        items.append(
+            {
+                "id": row["id"],
+                "name": name,
+                "enabled": bool(row["enabled"]),
+                "max_running": row["max_running"],
+                "categories": json.loads(row["categories"]) if "categories" in row.keys() and row["categories"] else [],
+                "task_types": json.loads(row["task_types"]),
+                "running_slots": len(active_tasks),
+                "active_tasks": active_tasks,
+                "health": health,
+                "cooldown_seconds": cooldown,
+                "failure_streak": streak_by_worker.get(name, 0),
+            }
+        )
+    return items
+
+
 @router.put("/config/workers/{worker_id}", response_model=WorkerConfigOut)
 def update_worker(worker_id: str, body: WorkerUpsertRequest):
     with get_conn() as conn:
@@ -369,6 +467,45 @@ def delete_worker(worker_id: str):
         record_event(conn, "worker.deleted", payload={"worker": row["name"]})
 
 
+@router.post("/config/workers/{worker_id}/reset-cooldown")
+def reset_worker_cooldown(worker_id: str):
+    """Clear a worker's quarantine/cooldown and failure streak so it resumes immediately."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, name FROM worker_configs WHERE id = ?", (worker_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Worker not found")
+        name = row["name"]
+        exact_key = json.dumps([name], ensure_ascii=False, separators=(",", ":"))
+        deleted = conn.execute(
+            """
+            DELETE FROM dispatcher_retry_state
+            WHERE state_type IN ('worker_unhealthy', 'worker_quota_error', 'failure_streak')
+              AND state_key = ?
+            """,
+            (exact_key,),
+        ).rowcount
+        # Also clear per-task worker_rejected entries targeting this worker
+        rejected_rows = conn.execute(
+            "SELECT state_key FROM dispatcher_retry_state WHERE state_type = 'worker_rejected'"
+        ).fetchall()
+        for rej in rejected_rows:
+            try:
+                key = json.loads(rej["state_key"])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(key, list) and len(key) == 3 and key[2] == name:
+                deleted += conn.execute(
+                    "DELETE FROM dispatcher_retry_state WHERE state_type = 'worker_rejected' AND state_key = ?",
+                    (rej["state_key"],),
+                ).rowcount
+        record_event(
+            conn,
+            "worker.cooldown_reset",
+            payload={"worker": name, "cleared_entries": deleted},
+        )
+    return {"ok": True, "worker": name, "cleared": deleted}
+
+
 @router.post("/config/workers/{worker_id}/test", response_model=WorkerTestResult)
 def test_worker(worker_id: str, timeout: int = 15):
     """Run the worker driver's in-process healthcheck against its configured endpoint."""
@@ -390,19 +527,33 @@ def test_worker(worker_id: str, timeout: int = 15):
         return WorkerTestResult(ok=False, detail=f"healthcheck could not run: {exc}", latency_ms=0)
 
 
+_POLL_PERSIST_INTERVAL_SECONDS = 10.0
+_poll_last_persisted_at: dict[str, float] = {}
+
+
 @router.get("/config/dispatch")
 def get_dispatch_config():
     """The dispatcher-facing config view: exact DispatchConfig shape, no extras.
 
     Every pull doubles as a dispatcher heartbeat (the loop fetches this each tick),
     recorded so /config/dispatcher-status can report liveness to the UI.
+    DB writes are throttled to once per 10s (well below the 30s online threshold)
+    so 3s polling does not contend on SQLite write locks.
     """
+    from cairn.server import db
+
+    db_key = str(db.current_db_path())
+    now_mono = time.monotonic()
+    last_written = _poll_last_persisted_at.get(db_key)
+    should_persist = last_written is None or (now_mono - last_written) >= _POLL_PERSIST_INTERVAL_SECONDS
     with get_conn() as conn:
         payload = _validated_dispatch_payload(conn)
-        conn.execute(
-            "UPDATE app_config SET dispatch_last_poll_at = ? WHERE id = 1",
-            (utcnow(),),
-        )
+        if should_persist:
+            conn.execute(
+                "UPDATE app_config SET dispatch_last_poll_at = ? WHERE id = 1",
+                (utcnow(),),
+            )
+            _poll_last_persisted_at[db_key] = now_mono
     payload.pop("server", None)
     return payload
 

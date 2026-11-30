@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 from pathlib import Path, PurePosixPath
 import tarfile
 import threading
@@ -50,15 +51,27 @@ class ContainerManager:
 
         The mount is a directory, so files uploaded after container creation still
         appear inside the running container. Missing/unusable dir -> no mount.
+
+        In Docker Compose, cairn-dispatcher runs inside a container while spawning
+        sibling worker containers via host docker.sock:
+        - local_root (inside dispatcher container) is where mkdir happens;
+        - CAIRN_HOST_ATTACHMENTS_DIR (when set) supplies the matching host-side
+          bind source path for the Docker daemon.
         """
-        root = self._config.attachments_dir or str(Path.home() / self.DEFAULT_ATTACHMENTS_SUBPATH)
-        directory = Path(root) / project_id
+        local_root = self._config.attachments_dir or str(Path.home() / self.DEFAULT_ATTACHMENTS_SUBPATH)
+        local_dir = Path(local_root) / project_id
         try:
-            directory.mkdir(parents=True, exist_ok=True)
+            local_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             LOG.warning("attachment dir unavailable project=%s error=%s", project_id, exc)
             return {}
-        return {str(directory): {"bind": self.CONTAINER_ATTACHMENTS_MOUNT, "mode": "ro"}}
+        host_root = os.environ.get("CAIRN_HOST_ATTACHMENTS_DIR", "").strip()
+        if host_root:
+            sep = "\\" if ("\\" in host_root and "/" not in host_root) else "/"
+            bind_source = f"{host_root.rstrip('/\\\\')}{sep}{project_id}"
+        else:
+            bind_source = str(local_dir)
+        return {bind_source: {"bind": self.CONTAINER_ATTACHMENTS_MOUNT, "mode": "ro"}}
 
     def container_name(self, project_id: str) -> str:
         sanitized = project_id.replace("/", "-")
@@ -107,12 +120,24 @@ class ContainerManager:
         raise RuntimeError(f"failed to create container {name}")
 
     def _ensure_running_lock(self, name: str) -> threading.Lock:
-        with self._ensure_running_locks_guard:
+        guard = getattr(self, "_ensure_running_locks_guard", None)
+        if guard is None:
+            guard = threading.Lock()
+            self._ensure_running_locks_guard = guard
+            self._ensure_running_locks = {}
+        with guard:
             lock = self._ensure_running_locks.get(name)
             if lock is None:
                 lock = threading.Lock()
                 self._ensure_running_locks[name] = lock
             return lock
+
+    def _drop_container_lock(self, name: str) -> None:
+        guard = getattr(self, "_ensure_running_locks_guard", None)
+        if guard is None:
+            return
+        with guard:
+            self._ensure_running_locks.pop(name, None)
 
     def inspect_state(self, name: str) -> str | None:
         container = self._get_container(name)
@@ -127,62 +152,86 @@ class ContainerManager:
 
     def cleanup_completed(self, project_id: str) -> bool:
         name = self.container_name(project_id)
-        state = self.inspect_state(name)
-        if state is None:
-            return True
-        container = self._require_container(name)
-        if self._config.completed_action == "remove":
-            LOG.info("removing completed project container project=%s container=%s", project_id, name)
-            try:
-                container.remove(force=True)
-            except NotFound:
+        removed = False
+        with self._ensure_running_lock(name):
+            state = self.inspect_state(name)
+            if state is None:
+                removed = True
+                ok = True
+            else:
+                container = self._require_container(name)
+                if self._config.completed_action == "remove":
+                    LOG.info("removing completed project container project=%s container=%s", project_id, name)
+                    try:
+                        container.remove(force=True)
+                    except NotFound:
+                        removed = True
+                        ok = True
+                    except DockerException as exc:
+                        LOG.warning("failed to remove container=%s error=%s", name, exc)
+                        return False
+                    else:
+                        ok = self.inspect_state(name) is None
+                        removed = ok
+                elif state == "running":
+                    LOG.info("stopping completed project container project=%s container=%s", project_id, name)
+                    try:
+                        container.stop(timeout=1)
+                    except NotFound:
+                        removed = True
+                        ok = True
+                    except DockerException as exc:
+                        LOG.warning("failed to stop container=%s error=%s", name, exc)
+                        return False
+                    else:
+                        ok = self.inspect_state(name) != "running"
+                else:
+                    ok = True
+        if removed:
+            self._drop_container_lock(name)
+        return ok
+
+    def cleanup_stopped(self, project_id: str) -> bool:
+        name = self.container_name(project_id)
+        with self._ensure_running_lock(name):
+            state = self.inspect_state(name)
+            if state != "running":
                 return True
-            except DockerException as exc:
-                LOG.warning("failed to remove container=%s error=%s", name, exc)
-                return False
-            return self.inspect_state(name) is None
-        elif state == "running":
-            LOG.info("stopping completed project container project=%s container=%s", project_id, name)
+            LOG.info("stopping stopped project container project=%s container=%s", project_id, name)
+            container = self._require_container(name)
             try:
                 container.stop(timeout=1)
             except NotFound:
                 return True
             except DockerException as exc:
-                LOG.warning("failed to stop container=%s error=%s", name, exc)
+                LOG.warning("failed to stop stopped project container=%s error=%s", name, exc)
                 return False
             return self.inspect_state(name) != "running"
-        return True
-
-    def cleanup_stopped(self, project_id: str) -> bool:
-        name = self.container_name(project_id)
-        state = self.inspect_state(name)
-        if state != "running":
-            return True
-        LOG.info("stopping stopped project container project=%s container=%s", project_id, name)
-        container = self._require_container(name)
-        try:
-            container.stop(timeout=1)
-        except NotFound:
-            return True
-        except DockerException as exc:
-            LOG.warning("failed to stop stopped project container=%s error=%s", name, exc)
-            return False
-        return self.inspect_state(name) != "running"
 
     def cleanup_orphan(self, name: str) -> bool:
-        state = self.inspect_state(name)
-        if state is None:
-            return True
-        LOG.info("removing orphan project container container=%s state=%s", name, state)
-        container = self._require_container(name)
-        try:
-            container.remove(force=True)
-        except NotFound:
-            return True
-        except DockerException as exc:
-            LOG.warning("failed to remove orphan container=%s error=%s", name, exc)
-            return False
-        return self.inspect_state(name) is None
+        removed = False
+        with self._ensure_running_lock(name):
+            state = self.inspect_state(name)
+            if state is None:
+                removed = True
+                ok = True
+            else:
+                LOG.info("removing orphan project container container=%s state=%s", name, state)
+                container = self._require_container(name)
+                try:
+                    container.remove(force=True)
+                except NotFound:
+                    removed = True
+                    ok = True
+                except DockerException as exc:
+                    LOG.warning("failed to remove orphan container=%s error=%s", name, exc)
+                    return False
+                else:
+                    ok = self.inspect_state(name) is None
+                    removed = ok
+        if removed:
+            self._drop_container_lock(name)
+        return ok
 
     def managed_container_names(self) -> list[str]:
         try:

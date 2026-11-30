@@ -234,11 +234,42 @@ export const deleteWorker = (id: string) =>
 export const testWorker = (id: string, timeout = 15) =>
   request<WorkerTestResult>(`/config/workers/${id}/test?timeout=${timeout}`, { method: "POST" });
 
+export const resetWorkerCooldown = (id: string) =>
+  request<{ ok: boolean; worker: string; cleared: number }>(
+    `/config/workers/${id}/reset-cooldown`,
+    { method: "POST" },
+  );
+
 export const fetchDispatcherStatus = () =>
   request<DispatcherStatus>("/config/dispatcher-status");
 
+export interface WorkerRuntimeTask {
+  project_id: string;
+  title: string;
+  task_type: "explore" | "reason";
+  intent_id?: string;
+}
+
+export interface WorkerRuntimeStatus {
+  id: string;
+  name: string;
+  enabled: boolean;
+  max_running: number;
+  categories: string[];
+  task_types: string[];
+  running_slots: number;
+  active_tasks: WorkerRuntimeTask[];
+  health: "healthy" | "unhealthy" | "quota_error";
+  cooldown_seconds: number;
+  failure_streak: number;
+}
+
+export const fetchWorkersRuntime = () =>
+  request<WorkerRuntimeStatus[]>("/config/workers/runtime");
+
 export const fetchEvents = (params: {
   since_id?: number;
+  before_id?: number;
   limit?: number;
   project_id?: string;
   challenge_id?: string;
@@ -248,6 +279,7 @@ export const fetchEvents = (params: {
 } = {}) => {
   const search = new URLSearchParams();
   if (params.since_id !== undefined) search.set("since_id", String(params.since_id));
+  if (params.before_id !== undefined) search.set("before_id", String(params.before_id));
   if (params.limit !== undefined) search.set("limit", String(params.limit));
   if (params.project_id) search.set("project_id", params.project_id);
   if (params.challenge_id) search.set("challenge_id", params.challenge_id);
@@ -293,6 +325,7 @@ export interface Competition {
   id: string;
   name: string;
   notes: string;
+  flag_prefix?: string;
   created_at: string;
 }
 
@@ -309,6 +342,7 @@ export interface Challenge {
   category: ChallengeCategory;
   difficulty: number;
   points: number;
+  priority?: number;
   description: string;
   env_url: string;
   goal_text: string;
@@ -331,6 +365,8 @@ export interface ChallengeUpsert {
   category: ChallengeCategory;
   difficulty: number;
   points: number;
+  priority?: number;
+  initial_status?: "active" | "stopped";
   description: string;
   env_url: string;
   goal_text: string;
@@ -350,12 +386,12 @@ export interface ChallengeFlag {
 export const fetchCompetitions = () =>
   request<CompetitionSummary[]>("/competitions");
 
-export const createCompetition = (body: { name: string; notes?: string }) =>
+export const createCompetition = (body: { name: string; notes?: string; flag_prefix?: string }) =>
   request<Competition>("/competitions", { method: "POST", body: JSON.stringify(body) });
 
 export const updateCompetition = (
   id: string,
-  body: { name?: string; notes?: string },
+  body: { name?: string; notes?: string; flag_prefix?: string },
 ) =>
   request<Competition>(`/competitions/${id}`, {
     method: "PUT",
@@ -400,6 +436,21 @@ export const updateChallengeStatus = (
     body: JSON.stringify({ status }),
   });
 
+export const bulkUpdateCompetitionChallengesStatus = (
+  competitionId: string,
+  status: "active" | "stopped",
+  challengeIds?: string[],
+) =>
+  request<{ updated: number; status: "active" | "stopped" }>(
+    `/competitions/${competitionId}/challenges/status`,
+    {
+      method: "PUT",
+      body: JSON.stringify(
+        challengeIds ? { status, challenge_ids: challengeIds } : { status },
+      ),
+    },
+  );
+
 export const restartChallenge = (id: string, description?: string) =>
   request<ChallengeSummary>(`/challenges/${id}/restart`, {
     method: "POST",
@@ -424,18 +475,35 @@ export const createChallengeFlag = (
     body: JSON.stringify(body),
   });
 
-export interface ChallengeWriteup {
+export type WriteupMode = "submit" | "rookie";
+export type WriteupGenerationMode = WriteupMode | "both";
+
+export interface WriteupVariant {
   challenge_id: string;
+  mode: WriteupMode;
   markdown: string;
   model: string;
-  generated_by: "llm" | "fallback";
+  generated_by: "llm" | "fallback" | "manual";
   created_at: string;
   updated_at: string;
+  status?: "ready" | "generating" | "error" | "missing";
+  error?: string;
 }
 
-export const fetchWriteup = async (id: string) => {
+export interface ChallengeWriteup extends WriteupVariant {
+  variants: Partial<Record<WriteupMode, WriteupVariant>>;
+}
+
+export interface WriteupStatus {
+  status: "idle" | "generating";
+  has_writeup: boolean;
+  generating_modes: WriteupMode[];
+  variants: Partial<Record<WriteupMode, WriteupVariant>>;
+}
+
+export const fetchWriteup = async (id: string, mode: WriteupMode = "submit") => {
   try {
-    return await request<ChallengeWriteup>(`/challenges/${id}/writeup`);
+    return await request<ChallengeWriteup>(`/challenges/${id}/writeup?mode=${mode}`);
   } catch (err) {
     // 尚未生成时后端返回 404 —— 这是「没有 WP」的正常状态，不是错误。
     if (err instanceof CairnApiError && err.status === 404) return null;
@@ -443,14 +511,21 @@ export const fetchWriteup = async (id: string) => {
   }
 };
 
+export const updateWriteup = (id: string, mode: WriteupMode, markdown: string) =>
+  request<ChallengeWriteup>(`/challenges/${id}/writeup`, {
+    method: "PUT",
+    body: JSON.stringify({ mode, markdown }),
+  });
+
 // 生成是后台任务：POST 只入队，前端轮询 status 直到 idle 再取正文。
-export const generateWriteup = (id: string) =>
-  request<{ status: string; already_running: boolean }>(`/challenges/${id}/writeup`, {
+export const generateWriteup = (id: string, mode: WriteupGenerationMode = "submit") =>
+  request<{ status: string; already_running: boolean; generating_modes?: WriteupMode[] }>(`/challenges/${id}/writeup`, {
     method: "POST",
+    body: JSON.stringify({ mode }),
   });
 
 export const fetchWriteupStatus = (id: string) =>
-  request<{ status: "idle" | "generating"; has_writeup: boolean }>(
+  request<WriteupStatus>(
     `/challenges/${id}/writeup/status`,
   );
 
@@ -493,6 +568,11 @@ export interface FlagCandidate {
 export const fetchFlagCandidates = (id: string) =>
   request<FlagCandidate[]>(`/challenges/${id}/flag-candidates`);
 
+export const fetchAllFlagCandidates = (competitionId?: string) => {
+  const query = competitionId ? `?competition_id=${encodeURIComponent(competitionId)}` : "";
+  return request<Record<string, FlagCandidate[]>>(`/challenges/flag-candidates${query}`);
+};
+
 // ---------------------------------------------------------------- 附件系统
 
 export interface ChallengeAttachment {
@@ -525,6 +605,139 @@ export async function uploadAttachment(challengeId: string, file: File) {
 
 export const deleteAttachment = (attachmentId: string) =>
   request<void>(`/attachments/${attachmentId}`, { method: "DELETE" });
+
+export interface WorkspaceFile {
+  path: string;
+  size: number;
+  modified_at: string;
+}
+
+export interface WorkspaceFilesResponse {
+  available: boolean;
+  backend: "container" | "local";
+  reason?: string;
+  files: WorkspaceFile[];
+}
+
+export const fetchWorkspaceFiles = (challengeId: string) =>
+  request<WorkspaceFilesResponse>(`/challenges/${challengeId}/workspace/files`);
+
+export interface WorkspacePreviewResponse {
+  path: string;
+  size: number;
+  truncated: boolean;
+  binary: boolean;
+  content: string;
+}
+
+export const fetchWorkspacePreview = (challengeId: string, path: string) =>
+  request<WorkspacePreviewResponse>(
+    `/challenges/${challengeId}/workspace/preview?path=${encodeURIComponent(path)}`,
+  );
+
+export interface SystemLogsResponse {
+  file: string;
+  filename: string;
+  exists: boolean;
+  size_bytes: number;
+  lines: string[];
+  content: string;
+}
+
+export const fetchSystemLogs = (file: string, lines = 200) =>
+  request<SystemLogsResponse>(
+    `/system/logs?file=${encodeURIComponent(file)}&lines=${lines}`,
+  );
+
+export interface LlmRecord {
+  id: number;
+  kind: string;
+  project_id: string | null;
+  challenge_id: string | null;
+  worker: string | null;
+  task_type: string | null;
+  intent_id: string | null;
+  cost_usd: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+  terminal_reason: string | null;
+  error: string | null;
+  created_at: string;
+}
+
+export const fetchLlmRecords = (limit = 80, projectId?: string) => {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (projectId) qs.set("project_id", projectId);
+  return request<{ records: LlmRecord[] }>(`/system/llm-records?${qs.toString()}`);
+};
+
+export interface TrafficSummary {
+  id: number;
+  project_id: string | null;
+  challenge_id: string | null;
+  method: string;
+  url: string;
+  host: string;
+  path: string;
+  status_code: number;
+  resp_length: number;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface TrafficDetail extends TrafficSummary {
+  req_headers: string;
+  req_body: string;
+  resp_headers: string;
+  resp_body: string;
+}
+
+export const fetchTrafficList = (opts?: { q?: string; status?: string; limit?: number }) => {
+  const qs = new URLSearchParams();
+  if (opts?.q) qs.set("q", opts.q);
+  if (opts?.status) qs.set("status", opts.status);
+  if (opts?.limit) qs.set("limit", String(opts.limit));
+  return request<{ items: TrafficSummary[] }>(`/traffic?${qs.toString()}`);
+};
+
+export const fetchTrafficDetail = (id: number) =>
+  request<TrafficDetail>(`/traffic/${id}`);
+
+export const clearTrafficRecords = (projectId?: string) =>
+  request<{ deleted: number }>(
+    projectId ? `/traffic?project_id=${encodeURIComponent(projectId)}` : "/traffic",
+    { method: "DELETE" },
+  );
+
+export interface RetestResult {
+  ok: boolean;
+  exit_code: number;
+  script_path: string;
+  env_url: string;
+  stdout: string;
+  stderr: string;
+  detected_flags: string[];
+  duration_ms: number;
+}
+
+export const retestChallengeExploit = (
+  challengeId: string,
+  body?: { env_url?: string; script_path?: string; timeout_seconds?: number },
+) =>
+  request<RetestResult>(`/challenges/${challengeId}/retest`, {
+    method: "POST",
+    body: JSON.stringify(body ?? {}),
+  });
+
+export const adoptQaAsHint = (challengeId: string, content: string) =>
+  request<{ id: string; project_id: string; created_at: string }>(
+    `/challenges/${challengeId}/ask/adopt-hint`,
+    {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    },
+  );
 
 // ---------------------------------------------------------------- Token 用量
 
@@ -561,14 +774,21 @@ export interface ImportFromPlatformRequest {
   base_url: string;
   token: string;
   limit: number;
+  start_paused?: boolean;
+  skip_existing?: boolean;
+  update_existing?: boolean;
 }
 
 export interface ImportFromPlatformResult {
   platform: string;
   fetched: number;
   imported_count: number;
+  skipped_count?: number;
+  updated_count?: number;
   attachment_count: number;
   imported: { title: string; attachments: string[] }[];
+  skipped?: { id: string; title: string }[];
+  updated?: { id: string; title: string }[];
   errors: { title: string; detail: string }[];
 }
 
@@ -587,6 +807,8 @@ export interface PlatformConfigView {
   base_url: string;
   token_masked: string;
   auto_submit: boolean;
+  auto_sync_minutes?: number;
+  last_sync_at?: string | null;
 }
 
 export interface PlatformConfigUpsert {
@@ -595,12 +817,14 @@ export interface PlatformConfigUpsert {
   /** 传回 token_masked 的哨兵 "***" = 保留旧值；空串 = 清除。 */
   token: string | null;
   auto_submit: boolean;
+  auto_sync_minutes?: number;
 }
 
 export interface PlatformSubmitResult {
   ok: boolean;
   status: string;
   detail: string;
+  synced_result?: "correct" | "wrong" | null;
 }
 
 export const fetchPlatformConfig = (competitionId: string) =>
@@ -657,6 +881,8 @@ export interface StagnationConfig {
   enabled: boolean;
   no_progress_minutes: number;
   inject_hint: boolean;
+  max_cost_usd_per_challenge?: number;
+  max_intents_per_challenge?: number;
 }
 
 export type NotifyTargetType = "ntfy" | "bark" | "wecom" | "webhook";
@@ -725,6 +951,12 @@ export const updateTechniqueCard = (id: string, body: TechniqueCardUpsert) =>
 export const deleteTechniqueCard = (id: string) =>
   request<void>(`/techniques/${id}`, { method: "DELETE" });
 
+export const distillChallengeCard = (challengeId: string) =>
+  request<{ ok: boolean; challenge_id: string; created: number }>(
+    `/challenges/${challengeId}/distill-card`,
+    { method: "POST" },
+  );
+
 // ---------------------------------------------------------------- 知识库桥（Des-CTF-Knowledge）
 
 export interface KbHit {
@@ -763,6 +995,15 @@ export interface KbPayloadResult {
   available?: string[];
   error?: string;
 }
+
+export interface KbStats {
+  available: boolean;
+  section_files: number;
+  wp_count: number;
+  trap_count: number;
+}
+
+export const fetchKbStats = () => request<KbStats>("/kb/stats");
 
 export const kbSearch = (q: string, category?: string, limit = 8) => {
   const params = new URLSearchParams({ q, limit: String(limit) });

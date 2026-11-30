@@ -1,4 +1,4 @@
-' CairnCTF one-click launcher (desktop icon entry). Fully silent: no window at all.
+' Zorvyn CTF one-click launcher (desktop icon entry). Fully silent: no window at all.
 ' Chain: this VBS -> restart-cairnctf.ps1 (stop old, clean .next, start 3 services hidden).
 ' NOTE: keep this file ASCII-only (wscript parses it as ANSI; non-ASCII bytes corrupt parsing).
 '       Path is derived from this script's own location, so the folder can be moved freely.

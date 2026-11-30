@@ -102,7 +102,17 @@ function clampNumber(value: unknown, min: number, max: number): number {
 }
 
 function summarizeImport(result: ImportFromPlatformResult, t: Translate): string {
-  const main = t("im.summary", { n: result.imported_count, a: result.attachment_count });
+  const skipped = result.skipped_count ?? 0;
+  const updated = result.updated_count ?? 0;
+  const main =
+    skipped > 0 || updated > 0
+      ? t("imp.syncSummary", {
+          added: result.imported_count,
+          updated,
+          skipped,
+          att: result.attachment_count,
+        })
+      : t("im.summary", { n: result.imported_count, a: result.attachment_count });
   if (!result.errors.length) return main;
   return t("im.summary.combined", {
     main,
@@ -124,6 +134,9 @@ export function ImportDialog({
   const [baseUrl, setBaseUrl] = React.useState("");
   const [token, setToken] = React.useState("");
   const [limit, setLimit] = React.useState("50");
+  // 批量导入默认先保持暂停，避免瞬间全开烧光算力与额度；用户可勾选取消。
+  const [startPaused, setStartPaused] = React.useState(true);
+  const [updateExisting, setUpdateExisting] = React.useState(false);
   // 赛事已绑定的平台配置：打开对话框时预填，token 留空提交即复用保存值。
   const [saved, setSaved] = React.useState<PlatformConfigView | null>(null);
   const { t } = useLang();
@@ -165,7 +178,11 @@ export function ImportDialog({
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index];
       try {
-        const body: ChallengeUpsert = { competition_id: competitionId, ...item };
+        const body: ChallengeUpsert = {
+          competition_id: competitionId,
+          ...item,
+          initial_status: startPaused ? "stopped" : "active",
+        };
         await createChallenge(body);
         succeeded += 1;
       } catch (error) {
@@ -211,12 +228,18 @@ export function ImportDialog({
         // 掩码哨兵 "***"：后端原样收到即回退到赛事保存的 token。
         token: token.trim() || "***",
         limit: cappedLimit,
+        start_paused: startPaused,
+        skip_existing: true,
+        update_existing: updateExisting,
       });
-      if (result.imported_count > 0) {
+      const changedCount = result.imported_count + (result.updated_count ?? 0);
+      if (changedCount > 0 || (result.skipped_count ?? 0) > 0) {
         toast.success(summarizeImport(result, t), {
           description: result.errors.length
             ? result.errors.slice(0, 2).map((e) => `${e.title}: ${e.detail}`).join("；")
-            : t("im.toast.platformOk.desc"),
+            : changedCount > 0
+              ? t("im.toast.platformOk.desc")
+              : undefined,
         });
         onOpenChange(false);
         onSaved();
@@ -327,6 +350,31 @@ export function ImportDialog({
             />
           </TabsContent>
         </Tabs>
+
+        <div className="space-y-2">
+          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground select-none">
+            <input
+              type="checkbox"
+              checked={startPaused}
+              onChange={(event) => setStartPaused(event.target.checked)}
+              disabled={importing}
+              className="size-3.5 accent-primary"
+            />
+            <span>{t("imp.startPaused")}</span>
+          </label>
+          {mode === "platform" && (
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground select-none">
+              <input
+                type="checkbox"
+                checked={updateExisting}
+                onChange={(event) => setUpdateExisting(event.target.checked)}
+                disabled={importing}
+                className="size-3.5 accent-primary"
+              />
+              <span>{t("imp.updateExisting")}</span>
+            </label>
+          )}
+        </div>
 
         <DialogFooter className="gap-2">
           {progress && mode === "json" && (

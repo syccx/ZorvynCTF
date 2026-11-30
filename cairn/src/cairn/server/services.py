@@ -268,6 +268,7 @@ def intent_to_model(conn: sqlite3.Connection, row: sqlite3.Row, project_id: str)
         created_at=row["created_at"],
         concluded_at=row["concluded_at"],
         dispatched_at=dispatched["created_at"] if dispatched is not None else None,
+        terminal_reason=row["terminal_reason"] if "terminal_reason" in row.keys() else None,
     )
 
 
@@ -276,7 +277,47 @@ def build_intents(conn: sqlite3.Connection, project_id: str) -> list[Intent]:
         "SELECT * FROM intents WHERE project_id = ? ORDER BY created_at",
         (project_id,),
     ).fetchall()
-    return [intent_to_model(conn, r, project_id) for r in rows]
+    if not rows:
+        return []
+
+    sources_by_intent: dict[str, list[str]] = {}
+    for src in conn.execute(
+        "SELECT intent_id, fact_id FROM intent_sources WHERE project_id = ? ORDER BY rowid",
+        (project_id,),
+    ).fetchall():
+        sources_by_intent.setdefault(src["intent_id"], []).append(src["fact_id"])
+
+    # 单次批量拉取项目 task.dispatched 事件并反查每条 intent 最近一次派发时间，
+    # 替代此前 N+1 的 events.payload LIKE 扫描。
+    dispatched_by_intent: dict[str, str] = {}
+    for ev in conn.execute(
+        "SELECT payload, created_at FROM events "
+        "WHERE project_id = ? AND kind = 'task.dispatched' ORDER BY id DESC",
+        (project_id,),
+    ).fetchall():
+        try:
+            payload = json.loads(ev["payload"]) if ev["payload"] else {}
+        except (ValueError, TypeError):
+            continue
+        iid = payload.get("intent_id")
+        if isinstance(iid, str) and iid not in dispatched_by_intent:
+            dispatched_by_intent[iid] = ev["created_at"]
+
+    return [
+        Intent(
+            id=row["id"],
+            **{"from": sources_by_intent.get(row["id"], [])},
+            to=row["to_fact_id"],
+            description=row["description"],
+            creator=row["creator"],
+            worker=row["worker"],
+            last_heartbeat_at=row["last_heartbeat_at"],
+            created_at=row["created_at"],
+            concluded_at=row["concluded_at"],
+            dispatched_at=dispatched_by_intent.get(row["id"]),
+        )
+        for row in rows
+    ]
 
 
 def get_intent_timeout(conn: sqlite3.Connection) -> int:
@@ -309,6 +350,7 @@ def project_meta_from_row(row: sqlite3.Row) -> ProjectMeta:
         created_at=row["created_at"],
         reason=project_reason_from_row(row),
         category=row["category"] if "category" in row.keys() else None,
+        priority=row["priority"] if "priority" in row.keys() else 0,
     )
 
 
@@ -329,9 +371,7 @@ def clear_project_reason(conn: sqlite3.Connection, project_id: str) -> None:
 def expire_workers(conn: sqlite3.Connection, project_id: str | None = None) -> None:
     timeout = get_intent_timeout(conn)
     now = utcnow()
-    query = """
-        UPDATE intents
-        SET worker = NULL
+    where = """
         WHERE to_fact_id IS NULL
           AND worker IS NOT NULL
           AND last_heartbeat_at IS NOT NULL
@@ -339,26 +379,36 @@ def expire_workers(conn: sqlite3.Connection, project_id: str | None = None) -> N
     """
     params: tuple = (now, timeout)
     if project_id is not None:
-        query = query.replace("WHERE ", "WHERE project_id = ? AND ", 1)
+        where = where.replace("WHERE ", "WHERE project_id = ? AND ", 1)
         params = (project_id, now, timeout)
-    conn.execute(query, params)
+    # 读接口（GET /projects）每次都会调用本函数：先只读探查，无过期行则不升级写锁。
+    if conn.execute(f"SELECT 1 FROM intents {where} LIMIT 1", params).fetchone() is None:
+        return
+    conn.execute(f"UPDATE intents SET worker = NULL {where}", params)
 
 
 def expire_reason_leases(conn: sqlite3.Connection, project_id: str | None = None) -> None:
     timeout = get_reason_timeout(conn)
     now = utcnow()
-    query = """
-        UPDATE projects
-        SET reason_worker = NULL,
-            reason_trigger = NULL,
-            reason_started_at = NULL,
-            reason_last_heartbeat_at = NULL
+    where = """
         WHERE reason_worker IS NOT NULL
           AND reason_last_heartbeat_at IS NOT NULL
           AND (julianday(?) - julianday(reason_last_heartbeat_at)) * 86400 > ?
     """
     params: tuple = (now, timeout)
     if project_id is not None:
-        query = query.replace("WHERE ", "WHERE id = ? AND ", 1)
+        where = where.replace("WHERE ", "WHERE id = ? AND ", 1)
         params = (project_id, now, timeout)
-    conn.execute(query, params)
+    if conn.execute(f"SELECT 1 FROM projects {where} LIMIT 1", params).fetchone() is None:
+        return
+    conn.execute(
+        f"""
+        UPDATE projects
+        SET reason_worker = NULL,
+            reason_trigger = NULL,
+            reason_started_at = NULL,
+            reason_last_heartbeat_at = NULL
+        {where}
+        """,
+        params,
+    )

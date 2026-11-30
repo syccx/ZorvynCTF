@@ -11,44 +11,113 @@
 
 FROM --platform=amd64 kalilinux/kali-rolling:latest
 
-# http.kali.org 及部分镜像的 https/重定向链路会指向 Docker 内 DNS 解析不了的站
-# （如 mirrors.neusoft.edu.cn）。USTC 的 http 源实测直连 200、无重定向。
-RUN echo "deb http://mirrors.ustc.edu.cn/kali kali-rolling main contrib non-free non-free-firmware" \
+ARG GH_PROXY=""
+ARG NPM_REGISTRY="https://registry.npmmirror.com"
+ARG PYPI_MIRROR="https://mirrors.aliyun.com/pypi/simple"
+ARG INSTALL_PLAYWRIGHT="0"
+ARG INSTALL_GHIDRA="0"
+ARG GHIDRA_URL="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.3.1_build/ghidra_11.3.1_PUBLIC_20250219.zip"
+
+# 同步完整版镜像源策略：删除 deb822 格式的 kali.sources，统一指向阿里云源，
+# 避免官方重定向器或 USTC 节点断连。
+RUN rm -f /etc/apt/sources.list.d/kali.sources && \
+    echo "deb http://mirrors.aliyun.com/kali kali-rolling main contrib non-free non-free-firmware" \
         > /etc/apt/sources.list
 
-# Core CTF toolset via kali repos (web recon / network / scripting).
-# --fix-missing 循环兜底：偶发的重定向 404/解析失败会在下一轮补齐。
-RUN apt-get -o Acquire::Retries=3 update && \
+# Core CTF toolset via kali repos (web / pwn / reverse / crypto / misc + nodejs/npm).
+RUN apt-get -o Acquire::Retries=5 update && \
+    installed=0; \
     for i in 1 2 3 4 5; do \
-        apt-get -o Acquire::Retries=3 -y install --no-install-recommends --fix-missing \
+        if apt-get -o Acquire::Retries=5 -y install --no-install-recommends --fix-missing \
             nmap sqlmap gobuster dirsearch whatweb nikto \
-            netcat-openbsd socat iputils-ping traceroute dnsutils whois tcpdump \
-            curl wget jq git unzip zip file vim nano less ripgrep fd-find \
+            netcat-openbsd socat iputils-ping traceroute dnsutils whois tcpdump tshark \
+            curl wget jq git unzip zip p7zip-full file vim nano less ripgrep fd-find tmux xxd \
             openssh-client sshpass ca-certificates sudo man-db \
-            python3 python3-pip python3-pwntools ruby perl gcc \
-        && break || sleep 3; \
+            gdb checksec binutils patchelf ltrace strace radare2 binwalk exiftool steghide \
+            php-cli nodejs npm \
+            python3 python3-pip python3-pwntools python3-gmpy2 ruby perl gcc g++ make; then \
+            installed=1; \
+            break; \
+        fi; \
+        sleep 3; \
     done && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
+    test "$installed" -eq 1 && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
 
 RUN useradd -m -s /bin/bash kali && \
     echo "kali ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+
+# Same evidence renderer and Chinese font as the full worker image.
+RUN set -eu; \
+    apt-get -o Acquire::Retries=5 update; \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends curl ca-certificates fonts-wqy-zenhei; \
+    case "$(uname -m)" in \
+      x86_64) freeze_arch=x86_64; freeze_sha=012fdbdd16c0c19570f9052aac34d16d93d7d0d3b565b05374cc59492f53539b ;; \
+      aarch64|arm64) freeze_arch=arm64; freeze_sha=ba1164c2e6d573af32df13ddc5868f7cdfc8b9992f26f53695787ca5f4274023 ;; \
+      *) echo "unsupported freeze architecture" >&2; exit 1 ;; \
+    esac; \
+    freeze_tmp=$(mktemp -d); \
+    curl -fL --retry 3 --connect-timeout 15 --max-time 180 \
+      "${GH_PROXY}https://github.com/charmbracelet/freeze/releases/download/v0.2.2/freeze_0.2.2_Linux_${freeze_arch}.tar.gz" -o "$freeze_tmp/freeze.tar.gz"; \
+    echo "$freeze_sha  $freeze_tmp/freeze.tar.gz" | sha256sum -c -; \
+    tar -xzf "$freeze_tmp/freeze.tar.gz" -C "$freeze_tmp"; \
+    freeze_bin=$(find "$freeze_tmp" -maxdepth 2 -type f -name freeze | head -n 1); \
+    test -n "$freeze_bin"; \
+    install -m 0755 "$freeze_bin" /usr/local/bin/freeze; \
+    rm -rf "$freeze_tmp" /var/lib/apt/lists/*
+
+RUN mkdir -p /home/kali/workspace && chown -R kali:kali /home/kali/workspace
 USER kali
 
-# claude CLI via npmmirror (driver type claudecode is the default worker).
-RUN sudo npm install -g --registry=https://registry.npmmirror.com @anthropic-ai/claude-code@2.1.98
+# claude CLI via configurable npm mirror (driver type claudecode is the default worker).
+RUN sudo npm install -g --registry="${NPM_REGISTRY}" @anthropic-ai/claude-code@2.1.98 && \
+    sudo npm cache clean --force
 
-# Python extras via tsinghua pypi mirror.
-RUN pip3 install --break-system-packages -i https://pypi.tuna.tsinghua.edu.cn/simple \
-        requests httpx
+# Python CTF essentials via configurable pypi mirror (crypto / reverse / web / misc / pwn).
+RUN sudo pip3 install --no-cache-dir --break-system-packages \
+        -i "${PYPI_MIRROR}" --extra-index-url https://pypi.org/simple \
+        requests httpx beautifulsoup4 pyjwt \
+        pycryptodome sympy z3-solver \
+        pillow scapy ROPgadget
+
+# Optional GDB enhancement (GEF) for Pwn/Reverse; best-effort so flaky GitHub never blocks slim builds.
+RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
+        "${GH_PROXY}https://raw.githubusercontent.com/hugsy/gef/main/gef.py" \
+        -o /home/kali/.gdbinit-gef.py && \
+    echo "source /home/kali/.gdbinit-gef.py" > /home/kali/.gdbinit || true
+
+# Optional headless browser for JS-heavy Web challenges: build with --build-arg INSTALL_PLAYWRIGHT=1.
+RUN if [ "${INSTALL_PLAYWRIGHT}" = "1" ]; then \
+        sudo npm install -g --registry="${NPM_REGISTRY}" @playwright/cli@latest && \
+        sudo npm cache clean --force && \
+        cd /tmp && PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright playwright-cli install; \
+    fi
+
+# Optional Headless Ghidra for deep Reverse/Pwn C decompilation: build with --build-arg INSTALL_GHIDRA=1.
+RUN if [ "${INSTALL_GHIDRA}" = "1" ]; then \
+        sudo apt-get -o Acquire::Retries=5 update && \
+        sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends openjdk-21-jre-headless && \
+        curl -fL --retry 3 --connect-timeout 15 --max-time 600 "${GH_PROXY}${GHIDRA_URL}" -o /tmp/ghidra.zip && \
+        sudo mkdir -p /opt && sudo unzip -q /tmp/ghidra.zip -d /opt && \
+        sudo mv /opt/ghidra_* /opt/ghidra && \
+        rm -f /tmp/ghidra.zip && \
+        sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*; \
+    fi
 
 ENV TZ=Asia/Shanghai
 ENV PYTHONUNBUFFERED=1
 ENV CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
-COPY ./.agents /home/kali/workspace/.agents
-COPY ./.agents /home/kali/workspace/.claude
-COPY ./AGENTS.md /home/kali/workspace/AGENTS.md
-COPY ./AGENTS.md /home/kali/workspace/CLAUDE.md
+COPY --chmod=0755 ./bin/ctf-recon /usr/local/bin/ctf-recon
+COPY --chmod=0755 ./bin/ctf-decompile /usr/local/bin/ctf-decompile
+COPY --chmod=0755 ./bin/ctf-trace-search /usr/local/bin/ctf-trace-search
+COPY --chmod=0755 ./bin/ctf-http-record /usr/local/bin/ctf-http-record
+RUN sudo mkdir -p /usr/local/share/cairn && sudo chmod 0755 /usr/local/share/cairn
+COPY --chmod=0644 ./bin/ghidra_export.py /usr/local/share/cairn/ghidra_export.py
+COPY --chown=kali:kali ./.agents /home/kali/workspace/.agents
+COPY --chown=kali:kali ./.agents /home/kali/workspace/.claude
+COPY --chown=kali:kali ./AGENTS.md /home/kali/workspace/AGENTS.md
+COPY --chown=kali:kali ./AGENTS.md /home/kali/workspace/CLAUDE.md
 
 WORKDIR /home/kali/workspace
 RUN git init

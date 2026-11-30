@@ -68,3 +68,19 @@ def test_configure_maps_disabled_bootstrap_mode_to_false(tmp_path, monkeypatch) 
         ("proj_001", 0),
         ("proj_002", 1),
     ]
+
+
+def test_configure_adds_failure_card_idempotency_key_to_legacy_schema(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "legacy-techniques.db"
+    legacy_schema = db.SCHEMA.replace("    source_challenge_key TEXT,\n", "")
+    with sqlite3.connect(path) as conn:
+        conn.executescript(legacy_schema)
+
+    monkeypatch.setattr(db, "_db_path", None)
+    db.configure(path)
+
+    with db.get_conn() as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(technique_cards)")}
+        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(technique_cards)")}
+    assert "source_challenge_key" in columns
+    assert "idx_technique_failure_challenge_key" in indexes

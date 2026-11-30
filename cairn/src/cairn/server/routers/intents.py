@@ -64,6 +64,9 @@ def create_intent(project_id: str, body: CreateIntentRequest):
             project_id=project_id,
             payload={"intent_id": iid, "creator": body.creator, "worker": body.worker, "from": body.from_},
         )
+        from cairn.server.stagnation import enforce_project_budget
+
+        enforce_project_budget(conn, project_id)
 
         return Intent(
             id=iid,
@@ -85,7 +88,11 @@ def create_intent(project_id: str, body: CreateIntentRequest):
 def heartbeat(project_id: str, intent_id: str, body: HeartbeatRequest):
     with get_conn() as conn:
         check_project_active(conn, project_id)
-        get_claimable_open_intent_or_404(conn, project_id, intent_id, body.worker)
+        row = get_claimable_open_intent_or_404(conn, project_id, intent_id, body.worker)
+        if body.renew_only and row["worker"] != body.worker:
+            from fastapi import HTTPException
+
+            raise HTTPException(409, "Intent lease was released or expired")
 
         now = utcnow()
         conn.execute(
@@ -139,14 +146,19 @@ def conclude(project_id: str, intent_id: str, body: ConcludeRequest):
             (fid, project_id, body.description),
         )
         conn.execute(
-            "UPDATE intents SET to_fact_id = ?, worker = ?, last_heartbeat_at = ?, concluded_at = ? WHERE id = ? AND project_id = ?",
-            (fid, body.worker, now, now, intent_id, project_id),
+            "UPDATE intents SET to_fact_id = ?, worker = ?, last_heartbeat_at = ?, concluded_at = ?, terminal_reason = ? WHERE id = ? AND project_id = ?",
+            (fid, body.worker, now, now, body.terminal_reason, intent_id, project_id),
         )
         record_event(
             conn,
             "intent.concluded",
             project_id=project_id,
-            payload={"intent_id": intent_id, "fact_id": fid, "worker": body.worker},
+            payload={
+                "intent_id": intent_id,
+                "fact_id": fid,
+                "worker": body.worker,
+                "terminal_reason": body.terminal_reason,
+            },
         )
 
         updated = conn.execute(

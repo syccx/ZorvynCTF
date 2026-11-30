@@ -28,6 +28,7 @@ class Intent(BaseModel):
     # 最近一次 task.dispatched 的时间（前端过程轨用它与 concluded_at 切时间窗
     # 过滤 task.output；未派发为 None）。从 events 表反查，见 intent_to_model。
     dispatched_at: str | None = None
+    terminal_reason: str | None = None
 
     model_config = {"populate_by_name": True}
 
@@ -55,6 +56,7 @@ class ProjectMeta(BaseModel):
     reason: ProjectReason | None = None
     # CTF 分类（web/pwn/...），由建题的 challenge 冗余写入；纯 agent 项目为 None。
     category: str | None = None
+    priority: int = 0
 
 
 class ProjectSummary(ProjectMeta):
@@ -146,6 +148,8 @@ class CreateIntentRequest(BaseModel):
 
 class HeartbeatRequest(BaseModel):
     worker: str
+    # True 时仅允许已持有该 intent 的 worker 续租，拒绝在已被 release 置 NULL 后幽灵重认领。
+    renew_only: bool = False
 
     @field_validator("worker")
     @classmethod
@@ -172,6 +176,7 @@ class ReasonClaimRequest(BaseModel):
 class ConcludeRequest(BaseModel):
     worker: str
     description: str
+    terminal_reason: str | None = None
 
     @field_validator("worker", "description")
     @classmethod
@@ -180,6 +185,16 @@ class ConcludeRequest(BaseModel):
         if not text:
             raise ValueError("must not be empty")
         return text
+
+
+class PlanTodoItem(BaseModel):
+    step: str
+    status: Literal["pending", "in_progress", "done", "blocked"] = "pending"
+    depends_on: str = ""
+
+
+class UpdatePlanTodoRequest(BaseModel):
+    items: list[PlanTodoItem] = Field(default_factory=list, max_length=30)
 
 
 class CompleteRequest(BaseModel):
@@ -333,12 +348,14 @@ class Competition(BaseModel):
     id: str
     name: str
     notes: str = ""
+    flag_prefix: str = ""
     created_at: str
 
 
 class CreateCompetitionRequest(BaseModel):
     name: str
     notes: str = ""
+    flag_prefix: str = ""
 
     @field_validator("name")
     @classmethod
@@ -357,6 +374,7 @@ class Challenge(BaseModel):
     category: ChallengeCategory = "misc"
     difficulty: int = Field(ge=0, le=10, default=0)
     points: int = Field(ge=0, default=0)
+    priority: int = Field(ge=0, le=10, default=0)
     description: str = ""
     env_url: str = ""
     goal_text: str = ""
@@ -371,6 +389,8 @@ class CreateChallengeRequest(BaseModel):
     category: ChallengeCategory = "misc"
     difficulty: int = Field(ge=0, le=10, default=0)
     points: int = Field(ge=0, default=0)
+    priority: int = Field(ge=0, le=10, default=0)
+    initial_status: Literal["active", "stopped"] = "active"
     description: str = ""
     env_url: str = ""
     goal_text: str = ""
@@ -417,6 +437,7 @@ class CompetitionSummary(Competition):
 class UpdateCompetitionRequest(BaseModel):
     name: str | None = None
     notes: str | None = None
+    flag_prefix: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -442,6 +463,7 @@ class UpdateChallengeRequest(BaseModel):
     category: ChallengeCategory | None = None
     difficulty: int | None = Field(default=None, ge=0, le=10)
     points: int | None = Field(default=None, ge=0)
+    priority: int | None = Field(default=None, ge=0, le=10)
     description: str | None = None
     env_url: str | None = None
     goal_text: str | None = None
@@ -459,6 +481,11 @@ class UpdateChallengeRequest(BaseModel):
 
 class UpdateChallengeStatusRequest(BaseModel):
     status: Literal["active", "stopped"]
+
+
+class BulkChallengeStatusRequest(BaseModel):
+    status: Literal["active", "stopped"]
+    challenge_ids: list[str] | None = None
 
 
 class RestartChallengeRequest(BaseModel):
@@ -483,6 +510,9 @@ class ImportFromPlatformRequest(BaseModel):
     base_url: str = ""
     token: str = ""
     limit: int = Field(ge=1, le=100, default=50)
+    start_paused: bool = False
+    skip_existing: bool = True
+    update_existing: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -507,6 +537,7 @@ class PlatformConfigRequest(BaseModel):
     # None = 不改；哨兵掩码 = 不改；空串 = 清除；其余 = 覆盖为新 token。
     token: str | None = None
     auto_submit: bool = False
+    auto_sync_minutes: int = Field(ge=0, le=1440, default=0)
 
 
 class PlatformConfigView(BaseModel):
@@ -514,10 +545,13 @@ class PlatformConfigView(BaseModel):
     base_url: str = ""
     token_masked: str = ""
     auto_submit: bool = False
+    auto_sync_minutes: int = 0
+    last_sync_at: str | None = None
 
 
 class PlatformSubmitRequest(BaseModel):
     flag: str | None = None
+    sync_local: bool = True
 
 
 class PlatformTestRequest(BaseModel):

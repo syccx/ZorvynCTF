@@ -11,8 +11,11 @@ import {
   Loader2,
   Paperclip,
   Pause,
+  Pin,
+  PinOff,
   Play,
   RotateCcw,
+  Terminal,
   Trash2,
   Trophy,
 } from "lucide-react";
@@ -32,6 +35,7 @@ import {
   deleteChallenge,
   requestContainerCleanup,
   restartChallenge,
+  updateChallenge,
   updateChallengeStatus,
   type ChallengeSummary,
 } from "@/lib/cairn";
@@ -41,9 +45,14 @@ import { useLang } from "@/lib/i18n";
 interface ChallengeCardProps {
   challenge: ChallengeSummary;
   onChanged: () => void;
+  onOpenLive?: (projectId: string, title: string) => void;
 }
 
-export function ChallengeCard({ challenge, onChanged }: ChallengeCardProps) {
+export function ChallengeCard({
+  challenge,
+  onChanged,
+  onOpenLive,
+}: ChallengeCardProps) {
   const [acting, setActing] = React.useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = React.useState(false);
   const router = useRouter();
@@ -53,6 +62,7 @@ export function ChallengeCard({ challenge, onChanged }: ChallengeCardProps) {
   const status = STATUS_META[challenge.status];
   const CategoryIcon = category.icon;
   const project = challenge.project;
+  const pinned = (challenge.priority ?? 0) > 0;
   const canRestart =
     challenge.status === "solved" || project?.status === "completed";
 
@@ -80,6 +90,13 @@ export function ChallengeCard({ challenge, onChanged }: ChallengeCardProps) {
           challenge.status === "paused" ? "active" : "stopped",
         ),
       challenge.status === "paused" ? t("ch.toast.toggled") : t("ch.toast.paused"),
+    );
+
+  const togglePin = () =>
+    run(
+      "pin",
+      () => updateChallenge(challenge.id, { priority: pinned ? 0 : 1 }),
+      pinned ? t("ch.unpin") : t("ch.pin"),
     );
 
   const restart = () =>
@@ -118,7 +135,10 @@ export function ChallengeCard({ challenge, onChanged }: ChallengeCardProps) {
 
   return (
     <Card
-      className="glass-card group relative flex cursor-pointer flex-col gap-3 overflow-hidden rounded-xl p-5 transition-all duration-300 hover:-translate-y-0.5 hover:border-primary/35"
+      className={cn(
+        "glass-card group relative flex cursor-pointer flex-col gap-3 overflow-hidden rounded-xl p-5 transition-all duration-300 hover:-translate-y-0.5 hover:border-primary/35",
+        pinned && "border-primary/45",
+      )}
       onClick={() => router.push(`/challenges/${challenge.id}`)}
     >
       {/* 头部：分类铭牌 + 附件数 | 分值 + 状态 + 悬停箭头 */}
@@ -136,6 +156,12 @@ export function ChallengeCard({ challenge, onChanged }: ChallengeCardProps) {
           <span className="truncate font-mono text-[11px] text-muted-foreground">
             {t(`cat.${challenge.category}`)}
           </span>
+          {pinned && (
+            <span className="flex shrink-0 items-center gap-0.5 rounded-full border border-primary/40 bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] text-primary">
+              <Pin className="size-2.5" />
+              {t("ch.pinnedBadge")}
+            </span>
+          )}
           {challenge.attachment_count > 0 && (
             <span
               title={t("ch.card.attachTip", { n: challenge.attachment_count })}
@@ -248,6 +274,43 @@ export function ChallengeCard({ challenge, onChanged }: ChallengeCardProps) {
           </button>
         )}
         <div className="flex items-center justify-end gap-1.5">
+        {challenge.project_id && onOpenLive && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-8"
+            title={t("ch.liveBtn")}
+            aria-label={t("ch.liveBtn")}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenLive(challenge.project_id!, challenge.title);
+            }}
+          >
+            <Terminal className="size-3.5" />
+          </Button>
+        )}
+        {challenge.status !== "solved" && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className={cn("size-8", pinned && "text-primary")}
+            title={pinned ? t("ch.unpin") : t("ch.pin")}
+            aria-label={pinned ? t("ch.unpin") : t("ch.pin")}
+            disabled={acting !== null}
+            onClick={(event) => {
+              event.stopPropagation();
+              togglePin();
+            }}
+          >
+            {acting === "pin" ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : pinned ? (
+              <PinOff className="size-3.5" />
+            ) : (
+              <Pin className="size-3.5" />
+            )}
+          </Button>
+        )}
         {challenge.status !== "solved" && (
           <Button
             variant="ghost"

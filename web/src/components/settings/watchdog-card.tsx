@@ -56,7 +56,7 @@ export function WatchdogCard() {
   const backfilledRef = React.useRef<string | null>(null);
   React.useEffect(() => {
     if (!data) return;
-    const version = `${data.stagnation.no_progress_minutes}:${data.stagnation.enabled}:${data.stagnation.inject_hint}:${data.notifications.targets.length}`;
+    const version = `${data.stagnation.no_progress_minutes}:${data.stagnation.enabled}:${data.stagnation.inject_hint}:${data.stagnation.max_cost_usd_per_challenge ?? 0}:${data.stagnation.max_intents_per_challenge ?? 0}:${data.notifications.targets.length}`;
     if (backfilledRef.current === version) return;
     backfilledRef.current = version;
     setStagnation({ ...data.stagnation });
@@ -165,6 +165,51 @@ export function WatchdogCard() {
               id="wd-hint"
               checked={stagnation.inject_hint}
               onCheckedChange={(checked) => setStagnation({ ...stagnation, inject_hint: checked })}
+            />
+          </div>
+        </div>
+      </div>
+
+      <Separator />
+
+      <div className="space-y-3">
+        <div>
+          <Label>{t("st.card.budget")}</Label>
+          <p className="mt-0.5 text-xs text-muted-foreground">{t("st.budget.desc")}</p>
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-2">
+            <Label htmlFor="wd-max-cost">{t("st.budget.maxCost")}</Label>
+            <Input
+              id="wd-max-cost"
+              type="number"
+              min={0}
+              step={0.5}
+              value={stagnation.max_cost_usd_per_challenge ?? 0}
+              onChange={(e) =>
+                setStagnation({
+                  ...stagnation,
+                  max_cost_usd_per_challenge: Math.max(0, Number(e.target.value) || 0),
+                })
+              }
+              className="font-mono"
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="wd-max-intents">{t("st.budget.maxIntents")}</Label>
+            <Input
+              id="wd-max-intents"
+              type="number"
+              min={0}
+              step={1}
+              value={stagnation.max_intents_per_challenge ?? 0}
+              onChange={(e) =>
+                setStagnation({
+                  ...stagnation,
+                  max_intents_per_challenge: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                })
+              }
+              className="font-mono"
             />
           </div>
         </div>

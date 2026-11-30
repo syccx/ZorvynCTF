@@ -7,6 +7,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import {
   ArrowLeft,
+  ClipboardList,
   FileUp,
   Pause,
   Play,
@@ -35,9 +36,9 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
+  bulkUpdateCompetitionChallengesStatus,
   fetchChallenges,
   fetchCompetitions,
-  updateChallengeStatus,
   type ChallengeStatus,
   type CompetitionSummary,
 } from "@/lib/cairn";
@@ -54,6 +55,7 @@ import { CompetitionCard } from "@/components/challenges/competition-card";
 import { CompetitionDialog } from "@/components/challenges/competition-dialog";
 import { ImportDialog } from "@/components/challenges/import-dialog";
 import { PlatformDialog } from "@/components/challenges/platform-dialog";
+import { LiveProcessSheet } from "@/components/live-process";
 import { useEventStream, useFlagAlerts } from "@/lib/use-event-stream";
 
 export default function ChallengesPage() {
@@ -205,9 +207,21 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
   const [wizardOpen, setWizardOpen] = React.useState(false);
   const [importOpen, setImportOpen] = React.useState(false);
   const [platformOpen, setPlatformOpen] = React.useState(false);
+  const [liveTarget, setLiveTarget] = React.useState<{
+    projectId: string;
+    title: string;
+  } | null>(null);
 
   // SSE 实时推送：卡片墙节流刷新；task.finished 顺带检查 flag 候选发桌面通知。
   const refreshRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(() => {
+    return () => {
+      if (refreshRef.current) {
+        clearTimeout(refreshRef.current);
+        refreshRef.current = null;
+      }
+    };
+  }, []);
   const scheduleRefresh = React.useCallback(() => {
     if (refreshRef.current) return;
     refreshRef.current = setTimeout(() => {
@@ -261,14 +275,16 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
   const hasActiveFilter =
     query.trim() !== "" || categoryTab !== "all" || statusFilter !== "all";
 
-  const runningCount =
-    challenges?.filter((c) => c.status === "running").length ?? 0;
-  const pausedCount =
-    challenges?.filter((c) => c.status === "paused").length ?? 0;
+  const bulkPool = React.useMemo(
+    () => (hasActiveFilter ? filtered : (challenges ?? [])),
+    [hasActiveFilter, filtered, challenges],
+  );
+  const runningCount = bulkPool.filter((c) => c.status === "running").length;
+  const pausedCount = bulkPool.filter((c) => c.status === "paused").length;
   const solved = challenges?.filter((c) => c.status === "solved").length ?? 0;
   const total = challenges?.length ?? 0;
 
-  // 批量暂停/恢复：先弹确认框列出影响面，确认后才逐个下发。
+  // 批量暂停/恢复：筛选激活时精准作用于当前筛选集，否则作用于整场赛事。
   const [bulkAction, setBulkAction] = React.useState<"active" | "stopped" | null>(
     null,
   );
@@ -276,12 +292,33 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
 
   const bulkTargets = React.useMemo(() => {
     if (!bulkAction) return [];
-    return (challenges ?? []).filter((challenge) =>
+    return bulkPool.filter((challenge) =>
       bulkAction === "stopped"
         ? challenge.status === "running"
         : challenge.status === "paused",
     );
-  }, [bulkAction, challenges]);
+  }, [bulkAction, bulkPool]);
+
+  async function exportSolvedFlags() {
+    const solvedItems = (challenges ?? []).filter((c) => c.status === "solved" && c.flag);
+    if (solvedItems.length === 0) {
+      toast.info(t("ch.exportFlagsEmpty"));
+      return;
+    }
+    const header = "| 题目 | 分类 | 分值 | Flag |\n| :--- | :--- | ---: | :--- |";
+    const rows = solvedItems.map((c) => {
+      const title = c.title.replace(/\|/g, "\\|");
+      const flag = (c.flag ?? "").replace(/\|/g, "\\|");
+      return `| ${title} | ${c.category} | ${c.points} | \`${flag}\` |`;
+    });
+    const table = [header, ...rows].join("\n");
+    try {
+      await navigator.clipboard.writeText(table);
+      toast.success(t("ch.exportFlagsCopied", { n: solvedItems.length }));
+    } catch {
+      toast.error(t("ch.toast.actionFailed"));
+    }
+  }
 
   async function runBulk() {
     if (!bulkAction || bulkTargets.length === 0) {
@@ -290,37 +327,30 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
     }
     const status = bulkAction;
     setBulkBusy(true);
-    let done = 0;
-    let failed = 0;
-    for (const challenge of bulkTargets) {
-      try {
-        await updateChallengeStatus(challenge.id, status);
-        done += 1;
-      } catch {
-        failed += 1;
+    try {
+      const result = await bulkUpdateCompetitionChallengesStatus(
+        competition.id,
+        status,
+        hasActiveFilter ? bulkTargets.map((c) => c.id) : undefined,
+      );
+      if (result.updated === 0) {
+        toast.info(t("ch.bulk.none"));
+      } else {
+        toast.success(
+          status === "stopped"
+            ? t("ch.toast.bulkDone", { n: result.updated })
+            : t("ch.toast.bulkResumed", { n: result.updated }),
+        );
       }
+      mutateChallenges();
+    } catch (error) {
+      toast.error(t("ch.toast.actionFailed"), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setBulkBusy(false);
+      setBulkAction(null);
     }
-    setBulkBusy(false);
-    setBulkAction(null);
-    if (failed === 0) {
-      toast.success(
-        status === "stopped"
-          ? t("ch.toast.bulkDone", { n: done })
-          : t("ch.toast.bulkResumed", { n: done }),
-      );
-    } else {
-      toast.warning(
-        t("ch.toast.bulkPartial", {
-          verb:
-            status === "stopped"
-              ? t("ch.toast.bulkVerbPause")
-              : t("ch.toast.bulkVerbResume"),
-          ok: done,
-          failed,
-        }),
-      );
-    }
-    mutateChallenges();
   }
 
   return (
@@ -344,7 +374,17 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
               : t("ch.subtitle.empty")}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {solved > 0 && (
+            <Button
+              variant="outline"
+              onClick={() => void exportSolvedFlags()}
+              title={t("ch.exportFlags")}
+            >
+              <ClipboardList className="size-4" />
+              {t("ch.exportFlags")}
+            </Button>
+          )}
           <Button
             variant="outline"
             onClick={() => setPlatformOpen(true)}
@@ -466,7 +506,9 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
                     onClick={() => setBulkAction("stopped")}
                   >
                     <Pause className="size-3.5" />
-                    {t("ch.bulk.pause")}
+                    {hasActiveFilter
+                      ? t("ch.bulk.filteredPause", { n: runningCount })
+                      : t("ch.bulk.pause")}
                   </Button>
                 )}
                 {pausedCount > 0 && (
@@ -477,7 +519,9 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
                     onClick={() => setBulkAction("active")}
                   >
                     <Play className="size-3.5" />
-                    {t("ch.bulk.resume")}
+                    {hasActiveFilter
+                      ? t("ch.bulk.filteredResume", { n: pausedCount })
+                      : t("ch.bulk.resume")}
                   </Button>
                 )}
                 <span className="ml-auto font-mono text-[12px] text-muted-foreground">
@@ -501,6 +545,9 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
                     key={challenge.id}
                     challenge={challenge}
                     onChanged={() => mutateChallenges()}
+                    onOpenLive={(projectId, title) =>
+                      setLiveTarget({ projectId, title })
+                    }
                   />
                 ))}
               </div>
@@ -525,6 +572,14 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
         competitionId={competition.id}
         open={platformOpen}
         onOpenChange={setPlatformOpen}
+      />
+      <LiveProcessSheet
+        projectId={liveTarget?.projectId ?? null}
+        title={liveTarget?.title}
+        open={liveTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setLiveTarget(null);
+        }}
       />
 
       <Dialog

@@ -123,14 +123,18 @@ def _probe(project_id: str, path: Path, hint_writer) -> None:
         except Exception:
             LOG.warning("probe extract failed project=%s file=%s", project_id, path.name, exc_info=True)
             extract_note = "\n命中固件打包格式，自动提取失败——请自行 binwalk -Me。"
-    hint_writer(
-        project_id,
-        (
-            f"[system] 大附件预跑（binwalk 签名扫描）完成：{path.name}"
-            f"（{size_label(path.stat().st_size) if path.is_file() else '未知大小'}）。"
-            f"签名摘要：\n{summary or '（未命中任何已知签名）'}{extract_note}"
-        ),
-    )
+    try:
+        hint_writer(
+            project_id,
+            (
+                f"[system] 大附件预跑（binwalk 签名扫描）完成：{path.name}"
+                f"（{size_label(path.stat().st_size) if path.is_file() else '未知大小'}）。"
+                f"签名摘要：\n{summary or '（未命中任何已知签名）'}{extract_note}"
+            ),
+        )
+    except Exception:  # noqa: BLE001 — 扫描期间删题可能触发外键约束错误，静默忽略
+        LOG.warning("probe hint write failed project=%s file=%s", project_id, path.name, exc_info=True)
+        return
     LOG.info("probe done project=%s file=%s extract=%s", project_id, path.name, needs_extract)
 
 
@@ -138,28 +142,48 @@ def _binwalk_scan(path: Path, image: str) -> str:
     import docker
 
     client = docker.from_env()
-    mounts = {str(path.parent): {"bind": _MOUNT_INNER, "mode": "ro"}}
-    output = client.containers.run(
-        image,
-        ["binwalk", f"{_MOUNT_INNER}/{path.name}"],
-        volumes=mounts,
-        remove=True,
-    )
-    return output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output)
+    try:
+        mounts = {str(path.parent): {"bind": _MOUNT_INNER, "mode": "ro"}}
+        output = client.containers.run(
+            image,
+            ["timeout", "-k", "5s", "120s", "binwalk", f"{_MOUNT_INNER}/{path.name}"],
+            volumes=mounts,
+            mem_limit="1g",
+            pids_limit=128,
+            remove=True,
+        )
+        return output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output)
+    finally:
+        client.close()
 
 
 def _binwalk_extract_detached(path: Path, image: str) -> None:
     import docker
 
     client = docker.from_env()
-    mounts = {str(path.parent): {"bind": _MOUNT_INNER, "mode": "rw"}}
-    client.containers.run(
-        image,
-        ["binwalk", "-Me", "--directory", _MOUNT_INNER, f"{_MOUNT_INNER}/{path.name}"],
-        volumes=mounts,
-        remove=True,
-        detach=True,
-    )
+    try:
+        mounts = {str(path.parent): {"bind": _MOUNT_INNER, "mode": "rw"}}
+        client.containers.run(
+            image,
+            [
+                "timeout",
+                "-k",
+                "10s",
+                "300s",
+                "binwalk",
+                "-Me",
+                "--directory",
+                _MOUNT_INNER,
+                f"{_MOUNT_INNER}/{path.name}",
+            ],
+            volumes=mounts,
+            mem_limit="1g",
+            pids_limit=128,
+            remove=True,
+            detach=True,
+        )
+    finally:
+        client.close()
 
 
 def size_label(size: int) -> str:

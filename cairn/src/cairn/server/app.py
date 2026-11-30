@@ -1,9 +1,12 @@
 from contextlib import asynccontextmanager
+import hmac
+import os
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from cairn import __version__
 from cairn.server import db
@@ -19,9 +22,12 @@ from cairn.server.routers import (
     knowledge,
     projects,
     qa,
+    retry_state,
     settings,
     stats,
     system,
+    traffic,
+    workspace,
     writeup,
 )
 
@@ -65,18 +71,16 @@ def _startup_housekeeping() -> None:
         log.warning("startup housekeeping failed: %s", exc)
 
 
-def _periodic_housekeeping() -> None:
+def _periodic_housekeeping(stop_event) -> None:
     """Prune events every few hours so multi-day sessions don't grow the DB
     unbounded (startup-only pruning misses long-running processes)."""
     import logging
     import threading
-    import time
 
     log = logging.getLogger("cairn.server.housekeeping")
 
     def loop() -> None:
-        while True:
-            time.sleep(EVENT_PRUNE_INTERVAL_SECONDS)
+        while not stop_event.wait(EVENT_PRUNE_INTERVAL_SECONDS):
             try:
                 _prune_events()
             except Exception as exc:
@@ -93,8 +97,7 @@ def _run_watchdog_sweep() -> None:
 
     log = logging.getLogger("cairn.server.watchdog")
     # 停滞扫描的写入（project.stagnant + hint）与通知发送必须各自独立短事务：
-    # 若共用一个连接，发送 HTTP（每目标最长 5+15s）期间会一直握着未提交的写锁，
-    # 活跃比赛时所有请求线程 busy_timeout 耗尽后全部 500 "database is locked"。
+    # notify.sweep_and_notify_detached() 仅在读写游标时短暂开库，发送 HTTP 期间零持锁。
     with db.get_conn() as conn:
         settings = stagnation.StagnationSettings.from_config_row(
             conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()
@@ -105,6 +108,15 @@ def _run_watchdog_sweep() -> None:
                 "stagnant project detected project=%s minutes_idle=%s",
                 entry["project_id"],
                 entry["minutes_idle"],
+            )
+        budget_paused = stagnation.handle_budget_limits(conn, settings)
+        for entry in budget_paused:
+            log.warning(
+                "budget limit paused project=%s reason=%s cost=%s intents=%s",
+                entry["project_id"],
+                entry["reason"],
+                entry["cost_usd"],
+                entry["intent_count"],
             )
         # worker 连续失败告警（同事务写入 worker.failing，通知走下一轮 sweep）
         failing = stagnation.find_failing_workers(conn)
@@ -119,18 +131,15 @@ def _run_watchdog_sweep() -> None:
             )
         if failing:
             conn.commit()
-    with db.get_conn() as conn:
-        notify.sweep_and_notify(conn)
+    notify.sweep_and_notify_detached()
 
 
-def _periodic_watchdog() -> None:
+def _periodic_watchdog(stop_event) -> None:
     """M7 无人值守：每 10 分钟扫描停滞项目（告警 + 注入换思路 Hint）并推送通知。"""
     import threading
-    import time
 
     def loop() -> None:
-        while True:
-            time.sleep(WATCHDOG_INTERVAL_SECONDS)
+        while not stop_event.wait(WATCHDOG_INTERVAL_SECONDS):
             try:
                 _run_watchdog_sweep()
             except Exception as exc:
@@ -141,14 +150,40 @@ def _periodic_watchdog() -> None:
     threading.Thread(target=loop, name="stagnation-watchdog", daemon=True).start()
 
 
+def _periodic_platform_sync(stop_event) -> None:
+    """定时检查开启了自动增量拉题的赛事，每 60 秒轮询一次到期赛事。"""
+    import logging
+    import threading
+
+    def loop() -> None:
+        while not stop_event.wait(60):
+            try:
+                from cairn.server.routers.importer import run_scheduled_platform_syncs
+
+                run_scheduled_platform_syncs()
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger("cairn.server.importer").warning(
+                    "periodic platform sync failed: %s", exc
+                )
+
+    threading.Thread(target=loop, name="platform-auto-sync", daemon=True).start()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import threading
+
     db.configure(db.DEFAULT_DB)
+    stop_event = threading.Event()
     _startup_housekeeping()
-    _periodic_housekeeping()
-    _periodic_watchdog()
+    _periodic_housekeeping(stop_event)
+    _periodic_watchdog(stop_event)
+    _periodic_platform_sync(stop_event)
     _kb_warmup()
-    yield
+    try:
+        yield
+    finally:
+        stop_event.set()
 
 
 def _kb_warmup() -> None:
@@ -169,14 +204,90 @@ def _kb_warmup() -> None:
 
 
 app = FastAPI(
-    title="CairnCTF",
+    title="Zorvyn CTF 操作台",
     description="Fact-graph based collaborative exploration protocol",
     version=__version__,
     lifespan=lifespan,
 )
 
+_AUTH_COOKIE = "cairn_token"
+_AUTH_EXEMPT_PATHS = frozenset({"/auth/status", "/auth/login", "/auth/logout"})
+
+
+def _configured_access_token() -> str:
+    return os.environ.get("CAIRN_ACCESS_TOKEN", "").strip()
+
+
+def _is_request_authorized(request: Request, expected: str) -> bool:
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        candidate = auth_header[7:].strip()
+        if candidate and hmac.compare_digest(candidate, expected):
+            return True
+    header_token = request.headers.get("x-cairn-token", "").strip()
+    if header_token and hmac.compare_digest(header_token, expected):
+        return True
+    cookie_token = (request.cookies.get(_AUTH_COOKIE) or "").strip()
+    if cookie_token and hmac.compare_digest(cookie_token, expected):
+        return True
+    return False
+
+
+@app.middleware("http")
+async def _access_token_guard(request: Request, call_next):
+    expected = _configured_access_token()
+    if not expected:
+        return await call_next(request)
+    path = request.url.path
+    if path in _AUTH_EXEMPT_PATHS or path.startswith("/static/"):
+        return await call_next(request)
+    if _is_request_authorized(request, expected):
+        return await call_next(request)
+    return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+
+
+class AuthLoginRequest(BaseModel):
+    token: str
+
+
+@app.get("/auth/status")
+def auth_status(request: Request):
+    expected = _configured_access_token()
+    if not expected:
+        return {"auth_required": False, "authenticated": True}
+    return {
+        "auth_required": True,
+        "authenticated": _is_request_authorized(request, expected),
+    }
+
+
+@app.post("/auth/login")
+def auth_login(body: AuthLoginRequest):
+    expected = _configured_access_token()
+    if not expected:
+        return {"ok": True, "auth_required": False}
+    if not hmac.compare_digest(body.token.strip(), expected):
+        raise HTTPException(401, "Invalid access token")
+    resp = JSONResponse({"ok": True, "auth_required": True})
+    resp.set_cookie(
+        key=_AUTH_COOKIE,
+        value=expected,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/auth/logout")
+def auth_logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=_AUTH_COOKIE, path="/")
+    return resp
+
 app.include_router(settings.router)
 app.include_router(projects.router)
+app.include_router(retry_state.router)
 app.include_router(hints.router)
 app.include_router(intents.router)
 app.include_router(export.router)
@@ -189,7 +300,9 @@ app.include_router(stats.router)
 app.include_router(writeup.router)
 app.include_router(knowledge.router)
 app.include_router(qa.router)
+app.include_router(workspace.router)
 app.include_router(system.router)
+app.include_router(traffic.router)
 
 
 @app.get("/", include_in_schema=False)

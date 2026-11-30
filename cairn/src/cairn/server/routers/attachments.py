@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, UploadFile
@@ -59,9 +61,12 @@ def list_attachments_for_challenge(conn, challenge_id: str) -> list[dict]:
     return [_attachment_from_row(row) for row in rows]
 
 
-def _runtime_execution() -> str:
-    with get_conn() as conn:
+def _runtime_execution(conn=None) -> str:
+    if conn is not None:
         row = conn.execute("SELECT runtime_json FROM app_config WHERE id = 1").fetchone()
+    else:
+        with get_conn() as local_conn:
+            row = local_conn.execute("SELECT runtime_json FROM app_config WHERE id = 1").fetchone()
     if row:
         try:
             return str(json.loads(row["runtime_json"]).get("execution", "container"))
@@ -70,8 +75,8 @@ def _runtime_execution() -> str:
     return "container"
 
 
-def _mount_hint_text(filename: str, project_id: str | None) -> str:
-    if _runtime_execution() == "container":
+def _mount_hint_text(filename: str, project_id: str | None, conn=None) -> str:
+    if _runtime_execution(conn=conn) == "container":
         return (
             f"题目附件「{filename}」已就绪：worker 容器内路径 {CONTAINER_MOUNT_POINT}/{filename}"
             "（attachments 目录只读挂载，上传后立即可见）。请下载后的第一时间查看并分析它。"
@@ -95,25 +100,32 @@ def upload_attachment(challenge_id: str, file: UploadFile):
 
     sha256 = hashlib.sha256()
     size = 0
+    tmp_path: Path | None = None
     try:
-        with target.open("wb") as sink:
+        fd, raw_tmp = tempfile.mkstemp(prefix=f".{filename}.", suffix=".part", dir=directory)
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "wb") as sink:
             while chunk := file.file.read(_CHUNK):
                 size += len(chunk)
                 if size > MAX_ATTACHMENT_BYTES:
-                    sink.close()
-                    target.unlink(missing_ok=True)
                     raise HTTPException(413, f"Attachment larger than {MAX_ATTACHMENT_BYTES} bytes")
                 sha256.update(chunk)
                 sink.write(chunk)
+        os.replace(tmp_path, target)
+        tmp_path = None
     except HTTPException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
     except OSError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         LOG.warning("attachment write failed challenge=%s error=%s", challenge_id, exc)
         raise HTTPException(500, "Failed to store attachment") from exc
 
     now = utcnow()
     with get_conn() as conn:
-        # 同名重新上传 = 覆盖旧记录（文件已覆盖），保持列表整洁。
+        # 同名重新上传 = 覆盖旧记录（文件已原子替换），保持列表整洁。
         conn.execute(
             "DELETE FROM challenge_attachments WHERE challenge_id = ? AND filename = ?",
             (challenge_id, filename),
@@ -126,10 +138,10 @@ def upload_attachment(challenge_id: str, file: UploadFile):
             """,
             (attachment_id, challenge_id, project_id, filename, size, sha256.hexdigest(), now),
         )
-        # 附件必须让 agent 知情才会被用上：自动注入一条 hint（事实不可变，hint 可追加）。
+        # 复用当前事务连接读取 execution，避免写事务内再开第二条数据库连接。
         conn.execute(
             "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
-            (next_hint_id(conn, project_id), project_id, _mount_hint_text(filename, project_id), now),
+            (next_hint_id(conn, project_id), project_id, _mount_hint_text(filename, project_id, conn=conn), now),
         )
         record_event(
             conn,
@@ -169,10 +181,6 @@ def _inject_system_hint(project_id: str, content: str) -> None:
             project_id=project_id,
             payload={"creator": "system", "source": "attachment_probe"},
         )
-
-
-def project_dir_ok(project_id: str | None) -> bool:
-    return bool(project_id)
 
 
 @router.get("/challenges/{challenge_id}/attachments")

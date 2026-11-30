@@ -4,7 +4,7 @@ from datetime import datetime
 import yaml
 
 from cairn.server.db import get_conn
-from cairn.server.services import expire_reason_leases, expire_workers, get_project_or_404
+from cairn.server.services import expire_reason_leases, expire_workers, get_project_or_404, record_event
 
 router = APIRouter(tags=["export"])
 
@@ -47,7 +47,9 @@ def _load_project_data(conn, project_id: str):
     return proj, facts, hints, intents, sources_by_intent
 
 
-def _export_yaml(conn, project_id: str) -> str:
+def _export_yaml(conn, project_id: str, *, compact: bool = False) -> str:
+    import json
+
     proj, facts, hints, intents, sources_by_intent = _load_project_data(conn, project_id)
 
     origin_desc = ""
@@ -67,6 +69,15 @@ def _export_yaml(conn, project_id: str) -> str:
         }
     }
 
+    raw_todo = proj["plan_todo_json"] if "plan_todo_json" in proj.keys() else None
+    if raw_todo:
+        try:
+            todo_items = json.loads(raw_todo)
+            if isinstance(todo_items, list) and todo_items:
+                data["plan_todo"] = todo_items
+        except Exception:  # noqa: BLE001
+            pass
+
     if hints:
         data["hints"] = [
             {
@@ -77,7 +88,16 @@ def _export_yaml(conn, project_id: str) -> str:
             for h in hints
         ]
 
-    data["facts"] = [{"id": f["id"], "description": f["description"]} for f in facts]
+    if compact and len(facts) > 20:
+        pinned = [f for f in facts if f["id"] in ("origin", "goal")]
+        others = [f for f in facts if f["id"] not in ("origin", "goal")]
+        cold, hot = others[:-16], others[-16:]
+        data["compacted_cold_facts"] = [
+            {"id": f["id"], "summary": f["description"][:140]} for f in cold
+        ]
+        data["facts"] = [{"id": f["id"], "description": f["description"]} for f in (*pinned, *hot)]
+    else:
+        data["facts"] = [{"id": f["id"], "description": f["description"]} for f in facts]
 
     intent_list = []
     for i in intents:
@@ -90,10 +110,21 @@ def _export_yaml(conn, project_id: str) -> str:
             "created_at": format_export_timestamp(i["created_at"]),
             "concluded_at": format_export_timestamp(i["concluded_at"]),
         }
+        term = i["terminal_reason"] if "terminal_reason" in i.keys() else None
+        if term:
+            entry["terminal_reason"] = term
         intent_list.append(entry)
 
     if intent_list:
-        data["intents"] = intent_list
+        if compact and len(intent_list) > 16:
+            open_or_recent = [e for e in intent_list if e["to"] is None]
+            concluded = [e for e in intent_list if e["to"] is not None]
+            if len(concluded) > 12:
+                data["compacted_concluded_intents_count"] = len(concluded) - 12
+                concluded = concluded[-12:]
+            data["intents"] = concluded + open_or_recent
+        else:
+            data["intents"] = intent_list
 
     return yaml.dump(data, allow_unicode=True, default_flow_style=False, sort_keys=False)
 
@@ -152,7 +183,7 @@ def _export_timeline(conn, project_id: str) -> str:
 
 
 @router.get("/projects/{project_id}/export")
-def export_project(project_id: str, format: str = "yaml"):
+def export_project(project_id: str, format: str = "yaml", compact: bool = False):
     if format not in ("yaml", "timeline", "techniques"):
         raise HTTPException(400, "Supported formats: yaml, timeline, techniques")
 
@@ -175,10 +206,23 @@ def export_project(project_id: str, format: str = "yaml"):
             cards = rotate_cards_for_injection(conn, pool)
             if cards:
                 mark_used(conn, category, [card["id"] for card in cards])
+                # 归因数据源：记录「本项目注入过哪些卡」。WP 生成时（writeup.py
+                # gather_context）据此让 LLM 回答「哪张卡帮到了你」，把
+                # 「注入了」升级为「注入了且有用」（2026-11-19 效果归因改造）。
+                record_event(
+                    conn,
+                    "technique.injected",
+                    project_id=project_id,
+                    payload={
+                        "card_ids": [card["id"] for card in cards],
+                        "card_titles": [card["title"] for card in cards],
+                        "category": category,
+                    },
+                )
             return Response(content=render_cards_block(cards), media_type="text/plain")
         if format == "timeline":
             text = _export_timeline(conn, project_id)
         else:
-            text = _export_yaml(conn, project_id)
+            text = _export_yaml(conn, project_id, compact=compact)
 
         return Response(content=text, media_type="text/plain")

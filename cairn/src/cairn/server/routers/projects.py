@@ -66,6 +66,7 @@ def list_projects():
                 created_at=row["created_at"],
                 reason=project_reason_from_row(row),
                 category=row["category"],
+                priority=row["priority"] if "priority" in row.keys() else 0,
                 fact_count=row["fact_count"],
                 intent_count=row["intent_count"],
                 working_intent_count=row["working_intent_count"],
@@ -403,3 +404,33 @@ def reopen_project(project_id: str, body: ReopenRequest):
             fact=Fact(id=fact_id, description=description),
             intent=intent_to_model(conn, updated_intent, project_id),
         )
+
+
+@router.get("/projects/{project_id}/todo")
+def get_project_todo(project_id: str):
+    import json
+
+    with get_conn() as conn:
+        proj = get_project_or_404(conn, project_id)
+        raw = proj["plan_todo_json"] if "plan_todo_json" in proj.keys() else None
+        try:
+            items = json.loads(raw) if raw else []
+        except Exception:  # noqa: BLE001
+            items = []
+        return {"project_id": project_id, "items": items if isinstance(items, list) else []}
+
+
+@router.put("/projects/{project_id}/todo")
+def update_project_todo(project_id: str, body: dict):
+    import json
+    from cairn.server.models import UpdatePlanTodoRequest
+
+    parsed = UpdatePlanTodoRequest.model_validate(body)
+    serialized = [item.model_dump() for item in parsed.items]
+    with get_conn() as conn:
+        get_project_or_404(conn, project_id)
+        conn.execute(
+            "UPDATE projects SET plan_todo_json = ? WHERE id = ?",
+            (json.dumps(serialized, ensure_ascii=False), project_id),
+        )
+        return {"project_id": project_id, "items": serialized}

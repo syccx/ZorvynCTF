@@ -17,8 +17,8 @@ from cairn.server.routers.attachments import (
     _mount_hint_text,
     sanitize_filename,
 )
-from cairn.server.routers.ctf import create_challenge
-from cairn.server.models import CreateChallengeRequest
+from cairn.server.routers.ctf import create_challenge, update_challenge
+from cairn.server.models import CreateChallengeRequest, UpdateChallengeRequest
 from cairn.server.services import next_attachment_id, next_hint_id, record_event, utcnow
 
 router = APIRouter(tags=["importer"])
@@ -167,23 +167,105 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
         token = competition["platform_token"] or ""
     headers = _headers(body.platform, token)
     try:
-        entries = _list_entries(body.base_url, headers, body.platform)
+        entries = _list_entries(base_url, headers, body.platform)
     except requests.RequestException as exc:
         raise HTTPException(502, f"平台不可达：{exc}") from exc
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc
 
+    with get_conn() as conn:
+        existing_rows = conn.execute(
+            """
+            SELECT id, title, category, points, description, platform_remote_id
+            FROM challenges
+            WHERE competition_id = ?
+            """,
+            (competition_id,),
+        ).fetchall()
+    existing_by_remote: dict[str, dict] = {}
+    existing_by_title: dict[str, dict] = {}
+    for row in existing_rows:
+        item = dict(row)
+        if item["platform_remote_id"]:
+            existing_by_remote[str(item["platform_remote_id"]).strip()] = item
+        if item["title"]:
+            existing_by_title[item["title"].strip().lower()] = item
+
     imported: list[dict] = []
+    skipped: list[dict] = []
+    updated: list[dict] = []
     errors: list[dict] = []
     attachment_count = 0
     for entry in entries[: body.limit]:
+        remote_id = str(entry.get("id") or "").strip()
+        raw_title = str(entry.get("name") or entry.get("title") or "").strip()
+        existing = (
+            existing_by_remote.get(remote_id)
+            if remote_id and remote_id in existing_by_remote
+            else existing_by_title.get(raw_title.lower())
+            if raw_title
+            else None
+        )
+        if existing is not None:
+            if remote_id and not existing.get("platform_remote_id"):
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE challenges SET platform_remote_id = ? WHERE id = ?",
+                        (remote_id, existing["id"]),
+                    )
+                existing["platform_remote_id"] = remote_id
+                existing_by_remote[remote_id] = existing
+            if body.update_existing:
+                try:
+                    draft = (
+                        _draft_from_gzctf(base_url, headers, entry)
+                        if body.platform == "gzctf"
+                        else _draft_from_ctfd(base_url, headers, entry)
+                    )
+                except Exception as exc:
+                    errors.append({"title": raw_title or existing["title"], "detail": str(exc)[:200]})
+                    continue
+                new_title = draft["title"][:120]
+                changed = (
+                    new_title != existing["title"]
+                    or draft["category"] != existing["category"]
+                    or int(draft["points"]) != int(existing["points"])
+                    or draft["description"].strip() != (existing["description"] or "").strip()
+                )
+                if changed:
+                    try:
+                        update_challenge(
+                            existing["id"],
+                            UpdateChallengeRequest(
+                                title=new_title,
+                                category=draft["category"],
+                                points=draft["points"],
+                                description=draft["description"],
+                            ),
+                        )
+                        existing.update(
+                            title=new_title,
+                            category=draft["category"],
+                            points=draft["points"],
+                            description=draft["description"],
+                        )
+                        updated.append({"id": existing["id"], "title": new_title})
+                    except Exception as exc:
+                        errors.append({"title": new_title, "detail": f"更新失败：{exc}"})
+                else:
+                    skipped.append({"id": existing["id"], "title": existing["title"]})
+                continue
+            if body.skip_existing:
+                skipped.append({"id": existing["id"], "title": existing["title"]})
+                continue
+
         try:
             if body.platform == "gzctf":
-                draft = _draft_from_gzctf(body.base_url, headers, entry)
+                draft = _draft_from_gzctf(base_url, headers, entry)
             else:
-                draft = _draft_from_ctfd(body.base_url, headers, entry)
+                draft = _draft_from_ctfd(base_url, headers, entry)
         except Exception as exc:  # 单题失败不阻断整批导入
-            errors.append({"title": str(entry.get("name") or entry.get("title") or "?"), "detail": str(exc)[:200]})
+            errors.append({"title": raw_title or "?", "detail": str(exc)[:200]})
             continue
         try:
             summary = create_challenge(
@@ -193,6 +275,7 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
                     category=draft["category"],
                     points=draft["points"],
                     description=draft["description"],
+                    initial_status="stopped" if body.start_paused else "active",
                 )
             )
         except Exception as exc:
@@ -200,13 +283,23 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
             continue
 
         # 记住平台远端 id（CTFd 数字 / GZCTF GUID），flag 验证正确后回传要用。
-        remote_id = str(entry.get("id") or "")
         if remote_id:
             with get_conn() as conn:
                 conn.execute(
                     "UPDATE challenges SET platform_remote_id = ? WHERE id = ?",
                     (remote_id, summary.id),
                 )
+        new_record = {
+            "id": summary.id,
+            "title": summary.title,
+            "category": summary.category,
+            "points": summary.points,
+            "description": summary.description,
+            "platform_remote_id": remote_id or None,
+        }
+        if remote_id:
+            existing_by_remote[remote_id] = new_record
+        existing_by_title[summary.title.strip().lower()] = new_record
 
         project_id = summary.project_id
         stored: list[str] = []
@@ -236,7 +329,7 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
                 )
                 conn.execute(
                     "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
-                    (next_hint_id(conn, project_id), project_id, _mount_hint_text(filename, project_id), now),
+                    (next_hint_id(conn, project_id), project_id, _mount_hint_text(filename, project_id, conn=conn), now),
                 )
         # 大附件后台预跑 binwalk（daemon 线程，不阻塞导入响应）
         from cairn.server import attachment_probe
@@ -263,6 +356,87 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
         "fetched": len(entries),
         "imported": imported,
         "imported_count": len(imported),
+        "skipped": skipped,
+        "skipped_count": len(skipped),
+        "updated": updated,
+        "updated_count": len(updated),
         "attachment_count": attachment_count,
         "errors": errors,
     }
+
+
+def _due_for_sync(last_sync_at: str | None, interval_minutes: int) -> bool:
+    if interval_minutes <= 0:
+        return False
+    if not last_sync_at:
+        return True
+    from datetime import datetime, timezone
+
+    try:
+        last_dt = datetime.strptime(last_sync_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return True
+    elapsed = (datetime.now(timezone.utc) - last_dt).total_seconds()
+    return elapsed >= interval_minutes * 60
+
+
+def run_scheduled_platform_syncs() -> list[dict]:
+    """Pull newly released challenges for competitions with platform_auto_sync_minutes > 0."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, name, platform_type, platform_url, platform_auto_sync_minutes, platform_last_sync_at
+            FROM competitions
+            WHERE platform_type IN ('ctfd', 'gzctf')
+              AND platform_url != ''
+              AND platform_auto_sync_minutes > 0
+            """
+        ).fetchall()
+    due = [
+        dict(row)
+        for row in rows
+        if _due_for_sync(row["platform_last_sync_at"], int(row["platform_auto_sync_minutes"] or 0))
+    ]
+    results: list[dict] = []
+    for comp in due:
+        cid = comp["id"]
+        now = utcnow()
+        try:
+            outcome = import_from_platform(
+                cid,
+                ImportFromPlatformRequest(
+                    platform=comp["platform_type"],
+                    base_url="",
+                    token="",
+                    limit=100,
+                    start_paused=False,
+                    skip_existing=True,
+                    update_existing=False,
+                ),
+            )
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE competitions SET platform_last_sync_at = ? WHERE id = ?",
+                    (now, cid),
+                )
+                if outcome.get("imported_count", 0) > 0:
+                    record_event(
+                        conn,
+                        "platform.auto_synced",
+                        payload={
+                            "competition_id": cid,
+                            "name": comp["name"],
+                            "imported_count": outcome["imported_count"],
+                            "skipped_count": outcome.get("skipped_count", 0),
+                        },
+                    )
+            results.append({"competition_id": cid, "ok": True, "imported_count": outcome.get("imported_count", 0)})
+        except Exception as exc:  # noqa: BLE001 — background sync must never crash thread
+            LOG.warning("scheduled platform sync failed competition=%s error=%s", cid, exc)
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE competitions SET platform_last_sync_at = ? WHERE id = ?",
+                    (now, cid),
+                )
+            results.append({"competition_id": cid, "ok": False, "error": str(exc)[:200]})
+    return results

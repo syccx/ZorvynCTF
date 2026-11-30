@@ -5,15 +5,18 @@ import Link from "next/link";
 import useSWR from "swr";
 import {
   Activity,
+  AlertTriangle,
   CircleCheck,
   CirclePause,
   Coins,
   Crosshair,
   Radio,
   Snail,
+  Terminal,
   Trophy,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -31,6 +34,7 @@ import {
   fetchEvents,
   fetchStagnantProjects,
   fetchUsageStats,
+  fetchWorkersRuntime,
   type CairnEvent,
   type ChallengeCategory,
 } from "@/lib/cairn";
@@ -49,11 +53,24 @@ import {
   DispatcherChip,
   useDispatcherStatus,
 } from "@/components/dispatcher-status";
+import { LiveProcessSheet } from "@/components/live-process";
 import { useEventStream, useFlagAlerts } from "@/lib/use-event-stream";
 
 const EVENT_POLL_MS = 5000;
+const EVENT_POLL_LIVE_MS = 30_000;
 const EVENT_LIMIT = 120;
 const EVENT_WINDOW = 500;
+
+/** 仅在运行中任务卡片内局部每秒/每15秒刷新耗时，避免触发整页 Dashboard 重渲染。 */
+const ElapsedText = React.memo(function ElapsedText({ since }: { since: string }) {
+  const [, tick] = React.useReducer((n: number) => n + 1, 0);
+  React.useEffect(() => {
+    const timer = setInterval(tick, 15_000);
+    return () => clearInterval(timer);
+  }, []);
+  return <>{elapsedSince(since)}</>;
+});
+const EMPTY_CHALLENGES: Awaited<ReturnType<typeof fetchChallenges>> = [];
 
 function ProgressRing({ solved, total }: { solved: number; total: number }) {
   const { t } = useLang();
@@ -98,23 +115,32 @@ function ProgressRing({ solved, total }: { solved: number; total: number }) {
 function StatCard({
   icon: Icon,
   label,
+  sublabel,
   value,
   tone,
 }: {
   icon: typeof Trophy;
   label: string;
+  sublabel?: string;
   value: number | string;
   tone: string;
 }) {
   return (
-    <Card className="glass-card flex items-center gap-3 rounded-xl p-4 transition-all duration-300 hover:-translate-y-0.5 hover:border-primary/35">
-      <div className={cn("flex size-9 items-center justify-center rounded-lg border", tone)}>
-        <Icon className="size-4" />
+    <Card className="glass-card flex flex-col justify-between gap-2.5 rounded-xl p-4 hover:border-white/15">
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <span className={cn("inline-flex size-5 items-center justify-center rounded", tone)}>
+          <Icon className="size-3.5" />
+        </span>
+        <span className="truncate">{label}</span>
       </div>
-      <div>
-        <div className="font-mono text-xl font-bold leading-none tabular-nums">{value}</div>
-        <div className="mt-1 text-xs text-muted-foreground">{label}</div>
+      <div className="font-mono text-2xl font-semibold tracking-tight text-foreground tabular-nums">
+        {value}
       </div>
+      {sublabel ? (
+        <div className="truncate font-mono text-[11px] text-muted-foreground/80">{sublabel}</div>
+      ) : (
+        <div className="h-3.5" />
+      )}
     </Card>
   );
 }
@@ -135,6 +161,17 @@ export default function DashboardPage() {
     () => fetchChallenges(),
     { refreshInterval: 10000 },
   );
+  const { data: workersRuntime } = useSWR("workers-runtime", fetchWorkersRuntime, {
+    refreshInterval: 10000,
+  });
+  const [liveTarget, setLiveTarget] = React.useState<{
+    projectId: string;
+    title: string;
+  } | null>(null);
+  const cooldownWorkers = React.useMemo(
+    () => (workersRuntime ?? []).filter((w) => w.enabled && w.cooldown_seconds > 0),
+    [workersRuntime],
+  );
 
   // Incremental event feed: first poll takes the recent tail, then only the
   // rows after the last seen id. Accumulation keeps dispatched events alive so
@@ -142,6 +179,7 @@ export default function DashboardPage() {
   // is the high-volume agent stream — it lives in the detail page's 实时过程
   // drawer, not in the status feed. SSE 推送负责即时性，5s 轮询兜底断线。
   const eventsRef = React.useRef<CairnEvent[]>([]);
+  const [streamLive, setStreamLive] = React.useState(false);
   const { data: events, mutate: mutateEvents } = useSWR(
     "events-cursor",
     async () => {
@@ -159,27 +197,28 @@ export default function DashboardPage() {
       }
       return eventsRef.current;
     },
-    { refreshInterval: EVENT_POLL_MS },
+    // SSE 在线时轮询降频到 30s 兜底，断线自动恢复 5s 轮询。
+    { refreshInterval: streamLive ? EVENT_POLL_LIVE_MS : EVENT_POLL_MS },
   );
 
   const { onEvent: onFlagEvent } = useFlagAlerts(challenges);
-  const { connected: streamLive } = useEventStream({
+  const { connected } = useEventStream({
     exclude_kind: "task.output",
     onEvent: (event) => {
-      mutateEvents();
+      // 直接增量合入 SSE 推送的新事件，避免每条事件反手再发一次 HTTP /events。
+      if (!eventsRef.current.some((item) => item.id === event.id)) {
+        eventsRef.current = [...eventsRef.current, event].slice(-EVENT_WINDOW);
+        void mutateEvents(eventsRef.current, { revalidate: false });
+      }
       onFlagEvent(event);
     },
   });
+  React.useEffect(() => {
+    setStreamLive(connected);
+  }, [connected]);
 
   const dispatcher = useDispatcherStatus();
   const [competitionFilter, setCompetitionFilter] = React.useState<string>("all");
-
-
-  const [, tickNow] = React.useReducer((state: number) => state + 1, 0);
-  React.useEffect(() => {
-    const timer = setInterval(tickNow, 15000);
-    return () => clearInterval(timer);
-  }, []);
 
   const effectiveFilter =
     competitionFilter !== "all" &&
@@ -196,10 +235,12 @@ export default function DashboardPage() {
       ),
     { refreshInterval: 20000 },
   );
-  const scoped =
-    effectiveFilter === "all"
-      ? (challenges ?? [])
-      : (challenges ?? []).filter((c) => c.competition_id === effectiveFilter);
+  const scoped = React.useMemo(() => {
+    const available = challenges ?? EMPTY_CHALLENGES;
+    return effectiveFilter === "all"
+      ? available
+      : available.filter((c) => c.competition_id === effectiveFilter);
+  }, [challenges, effectiveFilter]);
 
   const total = scoped.length;
   const solved = scoped.filter((c) => c.status === "solved").length;
@@ -304,6 +345,26 @@ export default function DashboardPage() {
 
       <DispatcherBanner status={dispatcher} className="mt-4" />
 
+      {cooldownWorkers.length > 0 && (
+        <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-300">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0" />
+            <span>
+              {t("dash.workerCooldownAlert", {
+                n: cooldownWorkers.length,
+                names: cooldownWorkers.map((w) => w.name).join(", "),
+              })}
+            </span>
+          </div>
+          <Link
+            href="/workers"
+            className="shrink-0 font-mono underline underline-offset-4 hover:text-amber-200"
+          >
+            {t("nav.workers")}
+          </Link>
+        </div>
+      )}
+
       <div className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-6">
         <StatCard icon={Crosshair} label={t("stat.total")} value={total} tone="border-primary/40 bg-primary/10 text-primary" />
         <StatCard icon={Trophy} label={t("stat.solved")} value={solved} tone="border-success/40 bg-success/10 text-success" />
@@ -322,6 +383,11 @@ export default function DashboardPage() {
         <StatCard
           icon={Coins}
           label={usage && usage.calls > 0 ? t("stat.tokens.calls", { n: usage.calls }) : t("stat.tokens")}
+          sublabel={
+            usage && usage.cost_usd > 0
+              ? t("dash.costSub", { cost: usage.cost_usd.toFixed(2) })
+              : undefined
+          }
           value={
             usage && usage.calls > 0
               ? formatTokens(usage.input_tokens + usage.output_tokens)
@@ -464,28 +530,55 @@ export default function DashboardPage() {
           </div>
         ) : (
           <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-            {runningTasks.map((task) => (
-              <div
-                key={task.key}
-                className="flex items-center justify-between gap-2 rounded-lg border border-primary/25 bg-primary/5 px-3 py-2"
-              >
-                <div className="min-w-0">
-                  <div className="truncate font-mono text-xs font-medium">
-                    {projectTitles.get(task.project_id ?? "") ?? task.project_id}
+            {runningTasks.map((task) => {
+              const title = projectTitles.get(task.project_id ?? "") ?? task.project_id ?? "";
+              return (
+                <div
+                  key={task.key}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-primary/25 bg-primary/5 px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-xs font-medium">{title}</div>
+                    <div className="font-mono text-[11px] text-muted-foreground">
+                      {task.task_type} · {task.worker}
+                    </div>
                   </div>
-                  <div className="font-mono text-[11px] text-muted-foreground">
-                    {task.task_type} · {task.worker}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="flex items-center gap-1 font-mono text-[11px] text-primary">
+                      <span className="size-1.5 animate-pulse rounded-full bg-primary" />
+                      <ElapsedText since={task.since} />
+                    </span>
+                    {task.project_id && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-7 text-muted-foreground hover:text-primary"
+                        title={t("dash.openLive")}
+                        aria-label={t("dash.openLive")}
+                        onClick={() =>
+                          setLiveTarget({ projectId: task.project_id!, title })
+                        }
+                      >
+                        <Terminal className="size-3.5" />
+                      </Button>
+                    )}
                   </div>
                 </div>
-                <span className="flex shrink-0 items-center gap-1 font-mono text-[11px] text-primary">
-                  <span className="size-1.5 animate-pulse rounded-full bg-primary" />
-                  {elapsedSince(task.since)}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </Card>
+
+      <LiveProcessSheet
+        projectId={liveTarget?.projectId ?? null}
+        title={liveTarget?.title}
+        open={liveTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setLiveTarget(null);
+        }}
+      />
     </div>
   );
 }

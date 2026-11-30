@@ -81,7 +81,8 @@ def run_reason_task(
                     health.status,
                     health.detail,
                 )
-                return "unhealthy"
+                # 欠费/鉴权类失败带上状态码，调度器据此挂长隔离。
+                return "unhealthy" if health.status not in (401, 402, 403) else f"unhealthy:{health.status}"
         open_intents = [
             {
                 "id": intent.id,
@@ -184,6 +185,13 @@ def run_reason_task(
         try:
             model_output = driver.extract_response_text(result.stdout, result.stderr)
             payload = parse_json_output(model_output)
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                raw_todo = payload["data"].get("plan_todo")
+                if isinstance(raw_todo, list):
+                    try:
+                        client.update_plan_todo(project.project.id, raw_todo)
+                    except Exception:  # noqa: BLE001
+                        pass
             kind, data = validate_reason_payload(
                 payload, open_intents_empty=not open_intents, max_intents=config.tasks.reason.max_intents,
             )

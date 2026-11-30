@@ -78,28 +78,32 @@ export function IntentProcessTrail({ projectId, intentId, windowStart, windowEnd
     setLoading(true);
     (async () => {
       try {
-        const collected: CairnEvent[] = [];
-        let cursor = Number.MAX_SAFE_INTEGER;
+        const byId = new Map<number, CairnEvent>();
+        let beforeId: number | undefined = undefined;
         let pages = 0;
         while (pages < MAX_PAGES) {
           const batch = await fetchEvents({
             project_id: projectId,
+            include_kind: "task.output",
             limit: PAGE_LIMIT,
-            // 游标分页：since_id=cursor-1 取 id 递减到旧的一页（服务端 oldest-first）。
-            // cursor 初值取不到就用 0——首轮改为 latest 拉法更省一次往返：
-            // 这里统一走游标，从当前最大 id 往回翻，等价且支持继续翻页。
-            since_id: pages === 0 && cursor === Number.MAX_SAFE_INTEGER ? 0 : Math.max(cursor - 1, 0),
+            ...(beforeId === undefined ? { latest: true } : { before_id: beforeId }),
           });
           if (batch.length === 0) break;
-          collected.push(...batch);
-          cursor = batch[0].id;
+          for (const item of batch) {
+            byId.set(item.id, item);
+          }
+          const oldestItem = batch[0];
+          if (oldestItem.id <= 1 || (beforeId !== undefined && oldestItem.id >= beforeId)) {
+            break;
+          }
+          beforeId = oldestItem.id;
           pages += 1;
-          // 已翻到窗口起点之前 → 够了
-          const oldest = batch[0].created_at;
-          if (oldest < windowStart) break;
+          // 已翻到窗口起点之前或不足一页 → 够了
+          if (oldestItem.created_at < windowStart || batch.length < PAGE_LIMIT) break;
         }
         if (cancelled) return;
-        const inRange = collected
+        const inRange = Array.from(byId.values())
+          .sort((a, b) => a.id - b.id)
           .filter((e) => e.kind === "task.output" && inWindow(e.created_at, windowStart, windowEnd))
           .map(toLine)
           .filter((line): line is TrailLine => line !== null);

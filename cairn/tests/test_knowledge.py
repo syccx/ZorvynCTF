@@ -90,7 +90,7 @@ def test_distill_from_writeup_with_fake_llm(client: TestClient, monkeypatch) -> 
         ensure_ascii=False,
     )
     monkeypatch.setattr(
-        "cairn.server.writeup.call_worker_llm", lambda env, prompt, timeout=None: fake_output
+        "cairn.server.writeup.call_worker_llm", lambda env, prompt, timeout=None, **_: fake_output
     )
     monkeypatch.setattr(
         "cairn.server.writeup._llm_candidates",
@@ -123,7 +123,7 @@ def test_distill_does_not_duplicate(client: TestClient, monkeypatch) -> None:
         conn.commit()
     monkeypatch.setattr(
         "cairn.server.writeup.call_worker_llm",
-        lambda env, prompt, timeout=None: json.dumps([{"title": "t", "points": "p"}]),
+        lambda env, prompt, timeout=None, **_: json.dumps([{"title": "t", "points": "p"}]),
     )
     monkeypatch.setattr(
         "cairn.server.writeup._llm_candidates",
@@ -148,7 +148,7 @@ def test_distill_llm_failure_is_silent(client: TestClient, monkeypatch) -> None:
 
     from cairn.server.writeup import WriteupError
 
-    def boom(env, prompt, timeout=None):
+    def boom(env, prompt, timeout=None, **_):
         raise WriteupError("LLM API unreachable")
 
     monkeypatch.setattr("cairn.server.writeup.call_worker_llm", boom)
@@ -406,3 +406,199 @@ def test_competition_archive_zip(client: TestClient, monkeypatch) -> None:
 
 def test_competition_archive_404(client: TestClient) -> None:
     assert client.get("/competitions/comp999/archive").status_code == 404
+
+
+# ------------------------------------------------- 失败复盘卡（2026-11-19）
+
+def _seed_unsolved_challenge(client: TestClient, category: str = "pwn", title: str = "Hard Pwn", facts: int = 6) -> dict:
+    """建一道未解出、带 project 与攻坚记录的题。"""
+    comp = client.post("/competitions", json={"name": "Fail CTF", "notes": ""}).json()["id"]
+    challenge = client.post(
+        "/challenges",
+        json={"competition_id": comp, "title": title, "category": category,
+              "points": 500, "description": "hard pwn", "env_url": "", "goal_text": "get flag"},
+    ).json()
+    project_id = client.get(f"/challenges/{challenge['id']}").json()["project_id"]
+    assert project_id, "challenge creation should spin up a project"
+    with db.get_conn() as conn:
+        for i in range(facts):
+            conn.execute(
+                "INSERT INTO facts (id, project_id, description) VALUES (?, ?, ?)",
+                (f"f{i:03d}", project_id, f"fact {i} 发现"),
+            )
+        conn.execute(
+            "INSERT INTO intents (id, project_id, description, creator, created_at, concluded_at)"
+            " VALUES ('i001', ?, '试了一堆堆题套路', 'explore', '2026-01-01T00:30:00Z', '2026-01-01T01:00:00Z')",
+            (project_id,),
+        )
+        conn.commit()
+    return challenge
+
+
+def test_failure_distill_stores_avoidance_card(client: TestClient, monkeypatch) -> None:
+    challenge = _seed_unsolved_challenge(client)
+    monkeypatch.setattr(
+        "cairn.server.writeup.call_worker_llm",
+        lambda env, prompt, timeout=None, **_: json.dumps(
+            {"title": "堆题无泄漏别硬打 tcache", "points": "无 show 函数时先找泄漏源"}
+        ),
+    )
+    monkeypatch.setattr(
+        "cairn.server.writeup._llm_candidates",
+        lambda: [("fake", {"ANTHROPIC_MODEL": "m", "ANTHROPIC_BASE_URL": "http://x"})],
+    )
+    assert knowledge.distill_failure_card(challenge["id"]) is True
+    cards = client.get("/techniques", params={"category": "pwn"}).json()
+    assert len(cards) == 1
+    assert cards[0]["origin"] == "failure"
+    assert cards[0]["source_challenge_id"] == challenge["id"]
+
+
+def test_failure_distill_serializes_duplicate_concurrent_calls(client: TestClient, monkeypatch) -> None:
+    import threading
+
+    challenge = _seed_unsolved_challenge(client)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def fake_llm(env, prompt, timeout=None, **_):
+        calls.append(1)
+        entered.set()
+        assert release.wait(2)
+        return json.dumps({"title": "avoid duplicate", "points": "serialize claim"})
+
+    monkeypatch.setattr("cairn.server.writeup.call_worker_llm", fake_llm)
+    monkeypatch.setattr(
+        "cairn.server.writeup._llm_candidates",
+        lambda: [("fake", {"ANTHROPIC_MODEL": "m", "ANTHROPIC_BASE_URL": "http://x"})],
+    )
+    result: list[bool] = []
+    first = threading.Thread(target=lambda: result.append(knowledge.distill_failure_card(challenge["id"])))
+    first.start()
+    assert entered.wait(2)
+    second = knowledge.distill_failure_card(challenge["id"])
+    release.set()
+    first.join(timeout=3)
+
+    assert result == [True]
+    assert second is False
+    assert len(calls) == 1
+
+
+def test_failure_distill_uses_snapshot_after_challenge_deletion(client: TestClient, monkeypatch) -> None:
+    challenge = _seed_unsolved_challenge(client)
+    with db.get_conn() as conn:
+        snapshot = knowledge.capture_failure_context(conn, challenge["id"])
+    monkeypatch.setattr(
+        "cairn.server.writeup.call_worker_llm",
+        lambda env, prompt, timeout=None, **_: json.dumps(
+            {"title": "deleted challenge lesson", "points": "snapshot facts survive deletion"}
+        ),
+    )
+    monkeypatch.setattr(
+        "cairn.server.writeup._llm_candidates",
+        lambda: [("fake", {"ANTHROPIC_MODEL": "m", "ANTHROPIC_BASE_URL": "http://x"})],
+    )
+    monkeypatch.setattr("cairn.server.routers.ctf._distill_failure_card_safe", lambda *_args: None)
+
+    assert client.delete(f"/challenges/{challenge['id']}").status_code == 204
+    assert knowledge.distill_failure_card(challenge["id"], snapshot=snapshot) is True
+    cards = client.get("/techniques", params={"category": "pwn"}).json()
+    assert len(cards) == 1
+    assert cards[0]["source_title"] == challenge["title"]
+
+
+def test_delete_challenge_distills_from_snapshot_end_to_end(client: TestClient, monkeypatch) -> None:
+    import time
+
+    challenge = _seed_unsolved_challenge(client)
+    monkeypatch.setattr(
+        "cairn.server.writeup.call_worker_llm",
+        lambda env, prompt, timeout=None, **_: json.dumps(
+            {"title": "saved before delete", "points": "preserve useful failure evidence"}
+        ),
+    )
+    monkeypatch.setattr(
+        "cairn.server.writeup._llm_candidates",
+        lambda: [("fake", {"ANTHROPIC_MODEL": "m", "ANTHROPIC_BASE_URL": "http://x"})],
+    )
+
+    assert client.delete(f"/challenges/{challenge['id']}").status_code == 204
+    deadline = time.monotonic() + 3
+    cards = []
+    while time.monotonic() < deadline:
+        cards = client.get("/techniques", params={"category": "pwn"}).json()
+        if cards:
+            break
+        time.sleep(0.02)
+    assert len(cards) == 1
+    assert cards[0]["source_title"] == challenge["title"]
+    assert cards[0]["source_challenge_id"] is None
+
+
+def test_failure_distill_skips_thin_records(client: TestClient, monkeypatch) -> None:
+    """攻坚记录太薄（<FAILURE_DISTILL_MIN_FACTS 条事实）不浪费 LLM 调用。"""
+    challenge = _seed_unsolved_challenge(client, facts=2)
+    called = []
+    monkeypatch.setattr(
+        "cairn.server.writeup.call_worker_llm",
+        lambda env, prompt, timeout=None, **_: called.append(1) or "{}",
+    )
+    assert knowledge.distill_failure_card(challenge["id"]) is False
+    assert not called
+
+
+def test_failure_distill_respects_llm_skip(client: TestClient, monkeypatch) -> None:
+    """LLM 判定无可提炼（skip:true）→ 不落库。"""
+    challenge = _seed_unsolved_challenge(client)
+    monkeypatch.setattr(
+        "cairn.server.writeup.call_worker_llm",
+        lambda env, prompt, timeout=None, **_: '{"skip": true}',
+    )
+    monkeypatch.setattr(
+        "cairn.server.writeup._llm_candidates",
+        lambda: [("fake", {"ANTHROPIC_MODEL": "m", "ANTHROPIC_BASE_URL": "http://x"})],
+    )
+    assert knowledge.distill_failure_card(challenge["id"]) is False
+    cards = client.get("/techniques", params={"category": "pwn"}).json()
+    assert cards == []
+
+
+def test_challenge_delete_triggers_failure_distill(client: TestClient, monkeypatch) -> None:
+    """删未解出的题 → 后台避坑卡提炼被触发。"""
+    challenge = _seed_unsolved_challenge(client)
+    called: list[str] = []
+    monkeypatch.setattr(
+        "cairn.server.routers.ctf._distill_failure_card_safe",
+        lambda cid, snapshot=None: called.append((cid, snapshot)),
+    )
+    client.delete(f"/challenges/{challenge['id']}")
+    assert called[0][0] == challenge["id"]
+    assert called[0][1]["title"] == challenge["title"]
+    assert called[0][1]["facts"]
+
+
+def test_challenge_stop_triggers_failure_distill(client: TestClient, monkeypatch) -> None:
+    """未解出的题停摆 → 后台避坑卡提炼被触发。"""
+    challenge = _seed_unsolved_challenge(client)
+    called: list[str] = []
+    monkeypatch.setattr(
+        "cairn.server.routers.ctf._distill_failure_card_safe",
+        lambda cid, snapshot=None: called.append(cid),
+    )
+    client.put(f"/challenges/{challenge['id']}/status", json={"status": "stopped"})
+    client.put(f"/challenges/{challenge['id']}/status", json={"status": "stopped"})
+    assert called == [challenge["id"]]
+
+
+def test_solved_challenge_stop_skips_failure_distill(client: TestClient, monkeypatch) -> None:
+    """已解出的题停摆不算失败攻坚，不触发。"""
+    challenge = _seed_solved_challenge(client, monkeypatch=monkeypatch)
+    called: list[str] = []
+    monkeypatch.setattr(
+        "cairn.server.routers.ctf._distill_failure_card_safe",
+        lambda cid, snapshot=None: called.append(cid),
+    )
+    client.put(f"/challenges/{challenge['id']}/status", json={"status": "stopped"})
+    assert called == []

@@ -56,6 +56,8 @@ def get_watchdog_settings():
             "enabled": stagnation.enabled,
             "no_progress_minutes": stagnation.no_progress_minutes,
             "inject_hint": stagnation.inject_hint,
+            "max_cost_usd_per_challenge": stagnation.max_cost_usd_per_challenge,
+            "max_intents_per_challenge": stagnation.max_intents_per_challenge,
         },
         "notifications": {"targets": raw_targets if isinstance(raw_targets, list) else []},
     }

@@ -18,12 +18,17 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 from typing import Any
 
 from cairn.server.db import get_conn
 from cairn.server.services import next_technique_id, record_event, utcnow
 
 LOG = logging.getLogger("cairn.server.knowledge")
+
+_failure_distill_lock = threading.Lock()
+_failure_distill_in_flight: set[str] = set()
+_failure_distill_pending: dict[str, dict[str, Any]] = {}
 
 # 注入 prompt 的技法卡上限：静态技法要点之外，历史卡只取命中最多的前 3 张。
 MAX_INJECTED_CARDS = 3
@@ -66,13 +71,186 @@ def distill_from_writeup(challenge_id: str) -> int:
         return 0
 
 
+# 失败复盘卡的触发门槛：攻坚记录太薄（没真正摸索过）不值得提炼。
+FAILURE_DISTILL_MIN_FACTS = 4
+
+
+FAILURE_DISTILL_PROMPT_TEMPLATE = """请从下面这道 {category} 分类 CTF 题的**未解出**攻坚记录中，提炼 1 张「避坑卡」。
+
+这道题最终没有解出。避坑卡记录的是：下次遇到同形态题目时，哪条路线被证明走不通/浪费了大量时间，
+什么样的信号应该更早触发换路。这是"负面经验"，与解出题的技法卡同等珍贵。
+
+避坑卡是 JSON 对象：{{"title": "一句话形态名（≤20字，描述信号而非题目）", "points": "要点 2-4 条：哪些路不通（附证据）、下次应先做什么、过早/过晚换路的教训（≤400字）"}}
+
+只输出一个 JSON 对象，不要输出其他内容。如果记录里确实没有可提炼的负面经验（比如刚建项目就停了），
+输出 {{"skip": true}}。
+
+# 攻坚记录（未解出）
+- 题目：{title}
+- 攻击图事实（已确认的客观发现）：
+{facts}
+- 已尝试并结论的探索方向：
+{intents}
+- 人类提示：
+{hints}
+"""
+
+
+def capture_failure_context(conn: sqlite3.Connection, challenge_id: str) -> dict[str, Any] | None:
+    """Capture the challenge and its project evidence before a cascading delete."""
+    challenge = conn.execute(
+        "SELECT id, title, category, project_id FROM challenges WHERE id = ?", (challenge_id,)
+    ).fetchone()
+    if challenge is None or not challenge["project_id"]:
+        return None
+    project_id = challenge["project_id"]
+    facts = [
+        _clip_fact(row["id"], row["description"])
+        for row in conn.execute(
+            "SELECT id, description FROM facts WHERE project_id = ? ORDER BY rowid", (project_id,)
+        )
+        if row["id"] not in ("origin", "goal")
+    ]
+    intents = [
+        f"- {row['description'][:300]}"
+        for row in conn.execute(
+            "SELECT description FROM intents WHERE project_id = ? AND concluded_at IS NOT NULL ORDER BY rowid",
+            (project_id,),
+        )
+    ]
+    hints = [
+        f"- {row['content'][:200]}"
+        for row in conn.execute(
+            "SELECT content FROM hints WHERE project_id = ? ORDER BY created_at", (project_id,)
+        )
+    ]
+    return {
+        "id": challenge["id"],
+        "title": challenge["title"],
+        "category": challenge["category"],
+        "project_id": project_id,
+        "source_challenge_id": challenge["id"],
+        "facts": facts,
+        "intents": intents,
+        "hints": hints,
+    }
+
+
+def distill_failure_card(challenge_id: str, *, snapshot: dict[str, Any] | None = None) -> bool:
+    """题目放弃（删除/停摆未解出）后调用：提炼一张避坑卡。返回是否落库。
+
+    与 distill_from_writeup 同纪律：锦上添花，失败静默；同题只提一次。
+    origin='failure' 与 llm/kb_import 卡同池注入——避坑卡在 explore prompt
+    里以「历史技法卡」出现，agent 读到的是"这种形态别走 X 路"。
+    """
+    with _failure_distill_lock:
+        if challenge_id in _failure_distill_in_flight:
+            if snapshot is not None:
+                _failure_distill_pending[challenge_id] = snapshot
+            return False
+        _failure_distill_in_flight.add(challenge_id)
+    completed = False
+    try:
+        result = False
+        current_snapshot = snapshot
+        while True:
+            result = _failure_distill_inner(challenge_id, snapshot=current_snapshot)
+            with _failure_distill_lock:
+                current_snapshot = _failure_distill_pending.pop(challenge_id, None)
+                if current_snapshot is None:
+                    _failure_distill_in_flight.discard(challenge_id)
+                    completed = True
+                    return result
+    except Exception:  # noqa: BLE001
+        LOG.exception("failure distillation failed for %s", challenge_id)
+        return False
+    finally:
+        if not completed:
+            with _failure_distill_lock:
+                _failure_distill_in_flight.discard(challenge_id)
+                _failure_distill_pending.pop(challenge_id, None)
+
+
+def _failure_distill_inner(challenge_id: str, *, snapshot: dict[str, Any] | None = None) -> bool:
+    from cairn.server.writeup import WriteupError, call_worker_llm, _llm_candidates
+
+    if snapshot is None:
+        with get_conn() as conn:
+            snapshot = capture_failure_context(conn, challenge_id)
+    if snapshot is None:
+        return False
+    with get_conn() as conn:
+        existing = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM technique_cards
+            WHERE origin = 'failure' AND (source_challenge_key = ? OR source_challenge_id = ?)
+            """,
+            (challenge_id, challenge_id),
+        ).fetchone()
+        if existing["n"] > 0:
+            return False
+        source_challenge_id = snapshot.get("source_challenge_id", challenge_id)
+        if conn.execute("SELECT 1 FROM challenges WHERE id = ?", (source_challenge_id,)).fetchone() is None:
+            source_challenge_id = None
+    facts = snapshot["facts"]
+    if len(facts) < FAILURE_DISTILL_MIN_FACTS:
+        LOG.info("failure distill skipped, too few facts (%s) for %s", len(facts), challenge_id)
+        return False
+    intents = snapshot["intents"]
+    hints = snapshot["hints"]
+    category = snapshot["category"]
+
+    prompt = FAILURE_DISTILL_PROMPT_TEMPLATE.format(
+        category=category or "misc",
+        title=snapshot["title"],
+        facts="\n".join(facts),
+        intents="\n".join(intents) or "（无）",
+        hints="\n".join(hints) or "（无）",
+    )
+
+    for label, env in _llm_candidates():
+        try:
+            text = call_worker_llm(
+                env, prompt, timeout=DISTILL_TIMEOUT, system_prompt=DISTILL_SYSTEM_PROMPT
+            )
+        except WriteupError as exc:
+            LOG.warning("failure distill: worker %s failed: %s", label, exc)
+            continue
+        cards = _parse_cards(text, category)
+        # 避坑卡只要一张（负面经验贵精不贵多；LLM 也可能输出数组，取首张）
+        if cards:
+            with get_conn() as conn:
+                stored = _store_cards(
+                    conn, [cards[0]], category,
+                    source_challenge_id=source_challenge_id,
+                    source_challenge_key=challenge_id,
+                    source_title=snapshot["title"],
+                    origin="failure",
+                )
+            if stored:
+                LOG.info("distilled failure card from %s (via %s)", challenge_id, label)
+            return bool(stored)
+        # {"skip": true} 的合法放弃
+        if '"skip"' in text:
+            LOG.info("failure distill: LLM judged %s has no extractable lesson", challenge_id)
+            return False
+    return False
+
+
+def _clip_fact(fact_id: str, description: str) -> str:
+    text = " ".join((description or "").split())
+    if len(text) > 500:
+        text = text[:500] + "…"
+    return f"- [{fact_id}] {text}"
+
+
 def _distill_inner(challenge_id: str) -> int:
     from cairn.server.writeup import WriteupError, call_worker_llm, get_stored_writeup, _llm_candidates
 
+    writeup_row = get_stored_writeup(challenge_id)
+    if writeup_row is None or not writeup_row["markdown"]:
+        return 0
     with get_conn() as conn:
-        writeup_row = get_stored_writeup(challenge_id)
-        if writeup_row is None or not writeup_row["markdown"]:
-            return 0
         challenge = conn.execute(
             "SELECT id, title, category FROM challenges WHERE id = ?", (challenge_id,)
         ).fetchone()
@@ -93,7 +271,9 @@ def _distill_inner(challenge_id: str) -> int:
     last_error: Exception | None = None
     for label, env in _llm_candidates():
         try:
-            text = call_worker_llm(env, prompt, timeout=DISTILL_TIMEOUT)
+            text = call_worker_llm(
+                env, prompt, timeout=DISTILL_TIMEOUT, system_prompt=DISTILL_SYSTEM_PROMPT
+            )
         except WriteupError as exc:
             LOG.warning("technique distill: worker %s failed: %s", label, exc)
             last_error = exc
@@ -206,7 +386,14 @@ def _parse_cards(text: str, category: str) -> list[dict[str, str]]:
             except json.JSONDecodeError:
                 continue
     if isinstance(data, dict):
-        data = data.get("cards") or data.get("data") or []
+        # {"cards":[...]} 包裹形态 → 解包；单张卡 {"title":..,"points":..}
+        # （failure distill 的输出契约）→ 包一层当单卡数组处理。
+        if "cards" in data or "data" in data:
+            data = data.get("cards") or data.get("data") or []
+        elif data.get("title") and data.get("points"):
+            data = [data]
+        else:
+            data = []
     if not isinstance(data, list):
         return []
     cards: list[dict[str, str]] = []
@@ -227,17 +414,19 @@ def _store_cards(
     category: str,
     *,
     source_challenge_id: str | None = None,
+    source_challenge_key: str | None = None,
     source_title: str = "",
     origin: str = "llm",
 ) -> int:
     now = utcnow()
     stored = 0
     for card in cards:
-        conn.execute(
-            """
-            INSERT INTO technique_cards (id, category, title, points, source_challenge_id,
-                                         source_title, origin, times_used, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+        insert_mode = "INSERT OR IGNORE" if source_challenge_key else "INSERT"
+        cursor = conn.execute(
+            f"""
+            {insert_mode} INTO technique_cards (id, category, title, points, source_challenge_id,
+                                         source_challenge_key, source_title, origin, times_used, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
                 next_technique_id(conn),
@@ -245,12 +434,13 @@ def _store_cards(
                 card["title"],
                 card["points"],
                 source_challenge_id,
+                source_challenge_key,
                 source_title,
                 origin,
                 now,
             ),
         )
-        stored += 1
+        stored += cursor.rowcount
     if stored:
         record_event(
             conn,

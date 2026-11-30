@@ -133,7 +133,8 @@ def test_explore_healthcheck_failure_releases_claim(monkeypatch) -> None:
         TaskCancellation(),
     )
 
-    assert outcome == "unhealthy"
+    # 401 是鉴权类失败：outcome 带状态码后缀，调度器据此挂长隔离
+    assert outcome == "unhealthy:401"
     assert client.released == [("proj_001", "i001", "test-worker")]
     assert containers.writes == []
 

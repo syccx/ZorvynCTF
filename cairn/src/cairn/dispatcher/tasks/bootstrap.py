@@ -9,16 +9,24 @@ from cairn.dispatcher.contracts import (
     validate_bootstrap_conclude_payload,
     validate_bootstrap_execute_payload,
 )
-from cairn.dispatcher.prompting import format_hints, load_prompt, render_prompt, kb_section, techniques_section
+from cairn.dispatcher.prompting import (
+    format_hints,
+    kb_section,
+    load_prompt,
+    oob_section,
+    render_prompt,
+    techniques_section,
+)
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.live_output import LiveOutputReporter
+from cairn.dispatcher.solve_evidence import SolveEvidenceSession, prepare_solve_evidence
 from cairn.dispatcher.tasks.common import (
     best_effort_release,
     cancel_reason,
-    did_timeout,
+    task_concludable,
     project_allows_conclude_fallback,
     preview,
     run_worker_process,
@@ -46,6 +54,7 @@ def run_bootstrap_task(
     healthcheck_timeout = config.runtime.healthcheck_timeout
     lease = HeartbeatLease.for_intent(client, project.project.id, intent.id, worker.name, config.runtime.interval)
     lease.start()
+    evidence = None
     try:
         container_name = container_manager.ensure_running(project.project.id)
 
@@ -66,7 +75,7 @@ def run_bootstrap_task(
                     worker.name,
                     cancellation.reason,
                 )
-                best_effort_release(client, project.project.id, intent.id, worker.name)
+                best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
                 return "cancelled"
             if lease.failure is not None:
                 LOG.warning(
@@ -76,7 +85,7 @@ def run_bootstrap_task(
                     worker.name,
                     lease.failure.status_code,
                 )
-                best_effort_release(client, project.project.id, intent.id, worker.name)
+                best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
                 return "failed"
             if not health.ok:
                 LOG.warning(
@@ -87,13 +96,21 @@ def run_bootstrap_task(
                     health.status,
                     health.detail,
                 )
-                best_effort_release(client, project.project.id, intent.id, worker.name)
-                return "unhealthy"
+                best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
+                # 欠费/鉴权类失败带上状态码，调度器据此挂长隔离（60s 重试
+                # 对 402 欠费毫无意义，只会每分钟白烧一轮探测）。
+                return "unhealthy" if health.status not in (401, 402, 403) else f"unhealthy:{health.status}"
 
+        evidence = prepare_solve_evidence(config, container_manager, container_name, client, project.project.id, worker, intent.id, "bootstrap")
         prompt = render_prompt(
             load_prompt(config.runtime.prompt_group, "bootstrap.md"),
             _bootstrap_prompt_replacements(project, client),
         )
+        oob_block = oob_section(config.common_env)
+        if oob_block:
+            prompt += oob_block
+        if evidence is not None:
+            prompt += evidence.prompt()
 
         session = driver.prepare_session()
         execute = driver.build_execute(worker, prompt, session)
@@ -112,6 +129,8 @@ def run_bootstrap_task(
             on_chunk=reporter.feed,
         )
         reporter.flush()
+        if evidence is not None:
+            evidence.collect()
         execute_ms = int((time.perf_counter() - execute_started) * 1000)
         session = driver.extract_session(session, first.stdout, first.stderr)
         cancelled = cancel_reason(first, cancellation)
@@ -124,7 +143,7 @@ def run_bootstrap_task(
                 cancelled,
                 execute_ms,
             )
-            best_effort_release(client, project.project.id, intent.id, worker.name)
+            best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
             return "cancelled"
         if lease.failure is not None:
             LOG.warning(
@@ -135,9 +154,9 @@ def run_bootstrap_task(
                 lease.failure.status_code,
                 execute_ms,
             )
-            best_effort_release(client, project.project.id, intent.id, worker.name)
+            best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
             return "failed"
-        if not did_timeout(first) and first.returncode == 0:
+        if not task_concludable(first, lease) and first.returncode == 0:
             try:
                 model_output = driver.extract_response_text(first.stdout, first.stderr)
                 payload = parse_json_output(model_output)
@@ -166,6 +185,7 @@ def run_bootstrap_task(
                     session,
                     lease,
                     cancellation,
+                    evidence,
                 )
             if kind == "rejected":
                 LOG.warning(
@@ -177,7 +197,7 @@ def run_bootstrap_task(
                     int((time.perf_counter() - task_started) * 1000),
                     preview(first.stdout),
                 )
-                best_effort_release(client, project.project.id, intent.id, worker.name)
+                best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
                 return "rejected"
             return _write_bootstrap_complete_result(
                 client,
@@ -190,17 +210,28 @@ def run_bootstrap_task(
                 phase_ms=execute_ms,
                 total_ms=int((time.perf_counter() - task_started) * 1000),
             )
-        if did_timeout(first):
-            LOG.warning(
-                "bootstrap timed out project=%s intent=%s worker=%s execute_ms=%s total_ms=%s stdout_preview=%s stderr_preview=%s",
-                project.project.id,
-                intent.id,
-                worker.name,
-                execute_ms,
-                int((time.perf_counter() - task_started) * 1000),
-                preview(first.stdout),
-                preview(first.stderr),
-            )
+        if task_concludable(first, lease):
+            if lease is not None and getattr(lease, "silence_killed", False):
+                LOG.warning(
+                    "bootstrap killed by silence watchdog project=%s intent=%s worker=%s execute_ms=%s total_ms=%s stdout_preview=%s",
+                    project.project.id,
+                    intent.id,
+                    worker.name,
+                    execute_ms,
+                    int((time.perf_counter() - task_started) * 1000),
+                    preview(first.stdout),
+                )
+            else:
+                LOG.warning(
+                    "bootstrap timed out project=%s intent=%s worker=%s execute_ms=%s total_ms=%s stdout_preview=%s stderr_preview=%s",
+                    project.project.id,
+                    intent.id,
+                    worker.name,
+                    execute_ms,
+                    int((time.perf_counter() - task_started) * 1000),
+                    preview(first.stdout),
+                    preview(first.stderr),
+                )
             return _try_conclude_fallback(
                 config,
                 client,
@@ -213,6 +244,7 @@ def run_bootstrap_task(
                 session,
                 lease,
                 cancellation,
+                evidence,
             )
         LOG.warning(
             "bootstrap command failed project=%s intent=%s worker=%s code=%s execute_ms=%s total_ms=%s stdout_preview=%s stderr_preview=%s",
@@ -225,13 +257,15 @@ def run_bootstrap_task(
             preview(first.stdout),
             preview(first.stderr),
         )
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "failed"
     except Exception:
         LOG.exception("bootstrap task crashed project=%s intent=%s worker=%s", project.project.id, intent.id, worker.name)
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "failed"
     finally:
+        if evidence is not None:
+            evidence.collect()
         lease.stop()
 
 
@@ -247,6 +281,7 @@ def _try_conclude_fallback(
     session: str | None,
     lease: HeartbeatLease,
     cancellation: TaskCancellation,
+    evidence: SolveEvidenceSession | None = None,
 ) -> str:
     if not driver.supports_conclude() or not session:
         LOG.info(
@@ -257,7 +292,7 @@ def _try_conclude_fallback(
             driver.supports_conclude(),
             bool(session),
         )
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "failed"
     if lease.failure is not None:
         LOG.warning(
@@ -266,7 +301,7 @@ def _try_conclude_fallback(
             intent.id,
             worker.name,
         )
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "failed"
     if cancellation.is_cancelled:
         LOG.info(
@@ -276,7 +311,7 @@ def _try_conclude_fallback(
             worker.name,
             cancellation.reason,
         )
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "cancelled"
 
     if not project_allows_conclude_fallback(
@@ -285,7 +320,7 @@ def _try_conclude_fallback(
         worker_name=worker.name,
         intent_id=intent.id,
     ):
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "failed"
 
     container_name = container_manager.ensure_running(project.project.id)
@@ -294,6 +329,11 @@ def _try_conclude_fallback(
         load_prompt(config.runtime.prompt_group, "bootstrap_conclude.md"),
         _bootstrap_prompt_replacements(project, client),
     )
+    if evidence is not None:
+        prompt += (
+            f"\nPreviously recorded structured evidence remains in {evidence.root}. "
+            "Preserve it; do not run new commands or collect new evidence during conclude.\n"
+        )
     conclude_argv = driver.build_conclude(worker, prompt, session)
     LOG.info("starting bootstrap conclude fallback project=%s intent=%s worker=%s", project.project.id, intent.id, worker.name)
     conclude_started = time.perf_counter()
@@ -310,6 +350,8 @@ def _try_conclude_fallback(
         on_chunk=conclude_reporter.feed,
     )
     conclude_reporter.flush()
+    if evidence is not None:
+        evidence.collect()
     conclude_ms = int((time.perf_counter() - conclude_started) * 1000)
     cancelled = cancel_reason(result, cancellation)
     if cancelled is not None:
@@ -321,10 +363,10 @@ def _try_conclude_fallback(
             cancelled,
             conclude_ms,
         )
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "cancelled"
     if lease.failure is not None:
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "failed"
     if result.timed_out or result.returncode != 0:
         LOG.warning(
@@ -338,7 +380,7 @@ def _try_conclude_fallback(
             preview(result.stdout),
             preview(result.stderr),
         )
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "failed"
     try:
         model_output = driver.extract_response_text(result.stdout, result.stderr)
@@ -364,7 +406,7 @@ def _try_conclude_fallback(
             preview(result.stdout),
             preview(result.stderr),
         )
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "failed"
     if kind == "rejected":
         LOG.warning(
@@ -375,7 +417,7 @@ def _try_conclude_fallback(
             conclude_ms,
             preview(result.stdout),
         )
-        best_effort_release(client, project.project.id, intent.id, worker.name)
+        best_effort_release(client, project.project.id, intent.id, worker.name, lease=lease)
         return "rejected"
     return write_conclude_result(
         client,

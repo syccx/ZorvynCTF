@@ -46,6 +46,58 @@ const TASK_TYPE_KEYS: Record<TaskType, DictKey> = {
 
 const ALL_CATEGORIES: WorkerCategory[] = ["web", "pwn", "crypto", "reverse", "misc", "other"];
 
+interface RoleTemplate {
+  id: string;
+  labelKey: DictKey;
+  taskTypes: TaskType[];
+  categories: WorkerCategory[];
+  maxRunning: number;
+  priority: number;
+}
+
+const ROLE_TEMPLATES: RoleTemplate[] = [
+  {
+    id: "reason",
+    labelKey: "wf.role.reason",
+    taskTypes: ["reason"],
+    categories: [],
+    maxRunning: 2,
+    priority: 1,
+  },
+  {
+    id: "executor",
+    labelKey: "wf.role.executor",
+    taskTypes: ["bootstrap", "explore"],
+    categories: [],
+    maxRunning: 2,
+    priority: 2,
+  },
+  {
+    id: "binCrypto",
+    labelKey: "wf.role.binCrypto",
+    taskTypes: ["bootstrap", "reason", "explore"],
+    categories: ["pwn", "reverse", "crypto"],
+    maxRunning: 2,
+    priority: 1,
+  },
+  {
+    id: "webMisc",
+    labelKey: "wf.role.webMisc",
+    taskTypes: ["bootstrap", "reason", "explore"],
+    categories: ["web", "misc"],
+    maxRunning: 2,
+    priority: 1,
+  },
+  {
+    id: "generalist",
+    labelKey: "wf.role.generalist",
+    taskTypes: ["bootstrap", "reason", "explore"],
+    categories: [],
+    maxRunning: 1,
+    priority: 5,
+  },
+];
+
 const CATEGORY_KEYS: Record<WorkerCategory, DictKey> = {
   web: "cat.web",
   pwn: "cat.pwn",
@@ -291,6 +343,30 @@ export function WorkerForm({
             )}
 
             <Separator />
+
+            <div className="space-y-2">
+              <Label>{t("wf.roleTemplates")}</Label>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {t("wf.roleTemplates.desc")}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {ROLE_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => {
+                      setTaskTypes(tpl.taskTypes);
+                      setCategories(tpl.categories);
+                      setMaxRunning(tpl.maxRunning);
+                      setPriority(tpl.priority);
+                    }}
+                    className="rounded-md border border-primary/30 bg-primary/5 px-2.5 py-1 font-mono text-[11px] text-primary transition-colors hover:border-primary/60 hover:bg-primary/15"
+                  >
+                    {t(tpl.labelKey)}
+                  </button>
+                ))}
+              </div>
+            </div>
 
             <div className="space-y-2">
               <Label>{t("wf.taskTypes")}</Label>

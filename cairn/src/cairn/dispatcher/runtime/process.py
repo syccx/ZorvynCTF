@@ -13,6 +13,8 @@ from docker.models.containers import Container
 
 LOG = logging.getLogger(__name__)
 EXEC_KILL_JOIN_TIMEOUT_SECONDS = 5.0
+# 防止失控工具（如无限打日志/扫描）把单个任务的 stdout/stderr 撑爆宿主机内存。
+MAX_CAPTURE_CHARS = 10 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -58,8 +60,11 @@ class ManagedProcess:
         self._api = container.client.api
         self._exec_id: str | None = None
         self._reader: threading.Thread | None = None
+        self._io_lock = threading.Lock()
         self._stdout: list[str] = []
         self._stderr: list[str] = []
+        self._stdout_chars = 0
+        self._stderr_chars = 0
         self._returncode: int | None = None
         self._timed_out = False
         self._cancel_reason: str | None = None
@@ -92,12 +97,15 @@ class ManagedProcess:
                 self._returncode = 137
             self._done.set()
         self._done.wait(timeout=0)
-        if self._read_error and not self._stderr:
-            self._stderr.append(self._read_error)
+        with self._io_lock:
+            if self._read_error and not self._stderr:
+                self._stderr.append(self._read_error)
+            stdout_text = "".join(self._stdout)
+            stderr_text = "".join(self._stderr)
         return ProcessResult(
             returncode=self._returncode if self._returncode is not None else 1,
-            stdout="".join(self._stdout),
-            stderr="".join(self._stderr),
+            stdout=stdout_text,
+            stderr=stderr_text,
             timed_out=self._timed_out,
             cancelled=self._cancel_reason is not None,
             cancel_reason=self._cancel_reason,
@@ -108,7 +116,7 @@ class ManagedProcess:
             return
         try:
             details = self._api.exec_inspect(self._exec_id)
-        except DockerException as exc:
+        except Exception as exc:  # noqa: BLE001 — Windows npipe 断连会抛 pywintypes.error 等非 DockerException
             LOG.warning("failed to inspect exec before kill exec_id=%s error=%s", self._exec_id, exc)
             return
         if not details.get("Running"):
@@ -124,6 +132,16 @@ class ManagedProcess:
             self._cancel_reason = reason
         self.kill()
 
+    def _append_output(self, target: list[str], current_len: int, chunk: str) -> int:
+        if current_len >= MAX_CAPTURE_CHARS:
+            return current_len
+        remaining = MAX_CAPTURE_CHARS - current_len
+        if len(chunk) > remaining:
+            target.append(chunk[:remaining])
+            return MAX_CAPTURE_CHARS
+        target.append(chunk)
+        return current_len + len(chunk)
+
     def _read_stream(self) -> None:
         assert self._exec_id is not None
         stream: Any | None = None
@@ -138,18 +156,26 @@ class ManagedProcess:
             for chunk in stream:
                 stdout, stderr = self._split_chunk(chunk)
                 if stdout:
-                    self._stdout.append(stdout)
+                    with self._io_lock:
+                        self._stdout_chars = self._append_output(self._stdout, self._stdout_chars, stdout)
                     if self._on_chunk is not None:
                         with suppress(Exception):
                             self._on_chunk(stdout)
                 if stderr:
-                    self._stderr.append(stderr)
-        except DockerException as exc:
+                    with self._io_lock:
+                        self._stderr_chars = self._append_output(self._stderr, self._stderr_chars, stderr)
+        except Exception as exc:  # noqa: BLE001 — Windows Docker Desktop 断连可能抛 pywintypes.error/OSError
             self._read_error = str(exc)
         finally:
             self._close_stream(stream)
-            self._returncode = self._resolve_exit_code()
-            self._done.set()
+            try:
+                self._returncode = self._resolve_exit_code()
+            except Exception as exc:  # noqa: BLE001
+                if self._read_error is None:
+                    self._read_error = str(exc)
+                self._returncode = 137 if self._timed_out else 1
+            finally:
+                self._done.set()
 
     @staticmethod
     def _close_stream(stream: Any | None) -> None:
@@ -171,7 +197,7 @@ class ManagedProcess:
         while True:
             try:
                 details = self._api.exec_inspect(self._exec_id)
-            except DockerException as exc:
+            except Exception as exc:  # noqa: BLE001
                 if self._read_error is None:
                     self._read_error = str(exc)
                 return 137 if self._timed_out else 1
@@ -183,15 +209,26 @@ class ManagedProcess:
             time.sleep(0.1)
 
     def _kill_pid(self, pid: int) -> None:
+        """递归杀死整棵进程树（先杀子进程再杀 timeout 包装进程），杜绝容器孤儿进程。"""
+        kill_tree_script = (
+            f"kill_tree() {{ "
+            f"  local p=$1; "
+            f"  for c in $(cat /proc/$p/task/*/children 2>/dev/null); do kill_tree $c; done; "
+            f"  kill -KILL $p 2>/dev/null || true; "
+            f"}}; "
+            f"kill -TERM -{pid} 2>/dev/null || true; "
+            f"kill_tree {pid}; "
+            f"kill -KILL -{pid} 2>/dev/null || true"
+        )
         last_error: str | None = None
         for command in (
+            ["/bin/sh", "-lc", kill_tree_script],
+            ["sh", "-lc", kill_tree_script],
             ["kill", "-KILL", str(pid)],
-            ["/bin/sh", "-lc", f"kill -KILL {pid}"],
-            ["sh", "-lc", f"kill -KILL {pid}"],
         ):
             try:
                 result = self._container.exec_run(command, stdout=False, stderr=False)
-            except APIError as exc:
+            except (APIError, DockerException, OSError) as exc:
                 last_error = str(exc)
                 continue
             exit_code = result.exit_code if hasattr(result, "exit_code") else None

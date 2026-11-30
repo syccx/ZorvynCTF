@@ -374,3 +374,18 @@ def test_worker_failing_is_registered_for_notification(tmp_path) -> None:
     title, body = message
     assert "Worker" in title
     assert "FHL" in body and "failed" in body
+
+
+# ----------------------------------------------------------- 新增通知 kind
+
+def test_build_message_covers_infra_and_quota_kinds() -> None:
+    """infra.failing / worker.quota_error 可通知（daemon 掉线 24h 无人知晓的教训）。"""
+    assert notify.build_message(
+        "infra.failing", None, {"detail": "docker daemon 不可达"}
+    ) == ("🧨 基础设施故障", "docker daemon 不可达")
+    title, body = notify.build_message(
+        "worker.quota_error", "proj_001",
+        {"worker": "deepseek", "status": "402", "isolation_seconds": 1800},
+    )
+    assert title == "💸 Worker 欠费/鉴权失效"
+    assert "deepseek" in body and "402" in body

@@ -36,6 +36,18 @@ def did_timeout(result: ProcessResult) -> bool:
     return not result.cancelled and (result.timed_out or result.returncode in (124, 137))
 
 
+def task_concludable(result: ProcessResult, lease: HeartbeatLease | None = None) -> bool:
+    """任务是否值得走 conclude fallback 收尾。
+
+    = 超时类终止（did_timeout）或静默看门狗早杀。二者都保留了现场会话，
+    conclude 一次短对话就能把结论捞回来；普通 returncode!=0 不算——多半是
+    CLI 自身崩了，会话不可靠。
+    """
+    if lease is not None and getattr(lease, "silence_killed", False):
+        return True
+    return did_timeout(result)
+
+
 def cancel_reason(result: ProcessResult, cancellation: TaskCancellation | None = None) -> str | None:
     if result.cancelled:
         return result.cancel_reason or "cancelled"
@@ -90,12 +102,24 @@ def run_worker_process(
         phase,
         timeout_seconds,
     )
+
+    def _chunk_with_heartbeat(chunk: str) -> None:
+        # 静默看门狗的数据源：任何输出都算「活着」。note_output 自身极轻
+        # （一次时间戳赋值），异常也绝不能打断输出管道。
+        if lease is not None:
+            try:
+                lease.note_output()
+            except Exception:  # noqa: BLE001
+                pass
+        if on_chunk is not None:
+            on_chunk(chunk)
+
     process = container_manager.build_exec_process(
         container_name,
         dict(worker.env),
         argv,
         timeout_seconds=timeout_seconds,
-        on_chunk=on_chunk,
+        on_chunk=_chunk_with_heartbeat if lease is not None else on_chunk,
     )
     process.start()
     if lease is not None:
@@ -228,7 +252,16 @@ def write_conclude_result_with_fact_id(
     return ConcludeWriteResult(status="failed", fact_id=None)
 
 
-def best_effort_release(client: CairnClient, project_id: str, intent_id: str, worker_name: str) -> None:
+def best_effort_release(
+    client: CairnClient,
+    project_id: str,
+    intent_id: str,
+    worker_name: str,
+    lease: HeartbeatLease | None = None,
+) -> None:
+    # 必须先停心跳线程再 release，避免滞后心跳在 release 后重新认领 intent。
+    if lease is not None:
+        lease.stop()
     response = client.release(project_id, intent_id, worker_name)
     if not response.ok and response.status_code not in (403, 409):
         LOG.warning(

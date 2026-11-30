@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""One-shot structured CTF recon helper for files and directories.
+
+Usage:
+    ctf-recon [path]          # defaults to /home/kali/attachments or current dir
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+MAX_FILES = 30
+MAX_CMD_OUT = 1500
+FLAG_HINT_RE = re.compile(r"(?:flag|ctf|key|pass|secret|http://|https://)[^\s\"'<>]{2,80}", re.IGNORECASE)
+
+
+def run(cmd: list[str], timeout: int = 8) -> str:
+    if shutil.which(cmd[0]) is None:
+        return ""
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        out = proc.stdout.strip()
+        if len(out) > MAX_CMD_OUT:
+            out = out[:MAX_CMD_OUT] + "\n... [truncated]"
+        return out
+    except Exception as exc:  # noqa: BLE001
+        return f"[error: {exc}]"
+
+
+def sha256_short(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def inspect_file(path: Path) -> None:
+    size = path.stat().st_size
+    ftype = run(["file", "-b", str(path)]) or "unknown"
+    print(f"\n=== {path} ({size} bytes, sha256:{sha256_short(path)}) ===")
+    print(f"type: {ftype}")
+
+    low = ftype.lower()
+    if "elf" in low:
+        chk = run(["checksec", f"--file={path}"]) or run(["pwn", "checksec", str(path)])
+        if chk:
+            print("[checksec]\n" + chk)
+        else:
+            hdr = run(["readelf", "-h", "-l", str(path)])
+            if hdr:
+                print("[readelf]\n" + hdr[:800])
+        syms = run(["nm", "-C", "--defined-only", str(path)])
+        if syms:
+            lines = [ln for ln in syms.splitlines() if " T " in ln or " t " in ln][:25]
+            if lines:
+                print("[functions]\n" + "\n".join(lines))
+
+    elif any(k in low for k in ("zip", "gzip", "tar", "7-zip", "rar", "archive")):
+        if "zip" in low and shutil.which("zipinfo"):
+            print("[zipinfo]\n" + run(["zipinfo", "-1", str(path)]))
+        elif shutil.which("7z"):
+            print("[7z list]\n" + run(["7z", "l", "-ba", str(path)]))
+
+    elif any(k in low for k in ("png", "jpeg", "jpg", "gif", "bmp", "audio", "wave", "mp3", "pdf")):
+        exif = run(["exiftool", str(path)])
+        if exif:
+            print("[exiftool]\n" + exif[:900])
+        bw = run(["binwalk", str(path)])
+        if bw:
+            print("[binwalk]\n" + bw[:700])
+
+    elif any(k in low for k in ("pcap", "capture")):
+        cap = run(["tshark", "-r", str(path), "-q", "-z", "io,phs"])
+        if cap:
+            print("[tshark protocol hierarchy]\n" + cap[:900])
+
+    if size <= 10 * 1024 * 1024:
+        strings_out = run(["strings", "-n", "6", str(path)])
+        if strings_out:
+            hits = []
+            seen = set()
+            for match in FLAG_HINT_RE.findall(strings_out):
+                if match not in seen:
+                    seen.add(match)
+                    hits.append(match)
+                if len(hits) >= 15:
+                    break
+            if hits:
+                print("[interesting strings]\n" + "\n".join(f"  {h}" for h in hits))
+
+
+def main() -> int:
+    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/home/kali/attachments")
+    if not target.exists():
+        target = Path.cwd()
+    if target.is_file():
+        inspect_file(target)
+        return 0
+    files = sorted(
+        p for p in target.rglob("*")
+        if p.is_file() and ".git" not in p.parts and "__pycache__" not in p.parts
+    )
+    if not files:
+        print(f"No files found under {target}")
+        return 0
+    print(f"Recon target: {target} ({len(files)} file(s), showing up to {MAX_FILES})")
+    for path in files[:MAX_FILES]:
+        inspect_file(path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

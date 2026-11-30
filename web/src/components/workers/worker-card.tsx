@@ -4,21 +4,26 @@ import * as React from "react";
 import { toast } from "sonner";
 import {
   Activity,
+  AlertTriangle,
   Loader2,
   Pencil,
   PlugZap,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { cn } from "@/lib/utils";
 import {
   deleteWorker,
+  resetWorkerCooldown,
   testWorker,
   updateWorker,
   type WorkerConfigOut,
+  type WorkerRuntimeStatus,
   type WorkerTestResult,
 } from "@/lib/cairn";
 import { PRESET_LABEL_KEYS, inferPreset } from "@/lib/providers";
@@ -31,16 +36,27 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   explore: "explore",
 };
 
+function formatCooldown(seconds: number): string {
+  if (seconds >= 60) {
+    const mins = Math.ceil(seconds / 60);
+    return `${mins}m`;
+  }
+  return `${Math.max(1, seconds)}s`;
+}
+
 interface WorkerCardProps {
   worker: WorkerConfigOut;
+  runtime?: WorkerRuntimeStatus;
   onChanged: () => void;
   onEdit: () => void;
 }
 
-export function WorkerCard({ worker, onChanged, onEdit }: WorkerCardProps) {
+export function WorkerCard({ worker, runtime, onChanged, onEdit }: WorkerCardProps) {
   const [testing, setTesting] = React.useState(false);
+  const [resetting, setResetting] = React.useState(false);
   const [result, setResult] = React.useState<WorkerTestResult | null>(null);
   const [toggling, setToggling] = React.useState(false);
+  const [deleteOpen, setDeleteOpen] = React.useState(false);
   const { t } = useLang();
 
   const preset = inferPreset(worker.type, worker.env);
@@ -76,6 +92,7 @@ export function WorkerCard({ worker, onChanged, onEdit }: WorkerCardProps) {
         name: worker.name,
         type: worker.type,
         task_types: worker.task_types,
+        categories: worker.categories ?? [],
         max_running: worker.max_running,
         priority: worker.priority,
         enabled,
@@ -88,6 +105,21 @@ export function WorkerCard({ worker, onChanged, onEdit }: WorkerCardProps) {
       });
     } finally {
       setToggling(false);
+    }
+  }
+
+  async function handleResetCooldown() {
+    setResetting(true);
+    try {
+      await resetWorkerCooldown(worker.id);
+      toast.success(t("wk.resetCooldownDone", { name: worker.name }));
+      onChanged();
+    } catch (error) {
+      toast.error(t("wk.resetCooldownFail"), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setResetting(false);
     }
   }
 
@@ -170,6 +202,62 @@ export function WorkerCard({ worker, onChanged, onEdit }: WorkerCardProps) {
             </span>
           )}
         </div>
+        {runtime && worker.enabled && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+            {runtime.running_slots > 0 ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-primary">
+                <Loader2 className="size-2.5 animate-spin" />
+                {t("wk.runtime.slots", {
+                  used: runtime.running_slots,
+                  max: runtime.max_running,
+                })}
+              </span>
+            ) : (
+              <span className="rounded-full border border-border bg-muted/40 px-2 py-0.5 text-muted-foreground">
+                {t("wk.runtime.idle")}
+              </span>
+            )}
+            {runtime.health === "quota_error" && runtime.cooldown_seconds > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-destructive/40 bg-destructive/10 px-2 py-0.5 text-destructive">
+                <AlertTriangle className="size-2.5" />
+                {t("wk.runtime.quota", { t: formatCooldown(runtime.cooldown_seconds) })}
+              </span>
+            )}
+            {runtime.health === "unhealthy" && runtime.cooldown_seconds > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-400">
+                <AlertTriangle className="size-2.5" />
+                {t("wk.runtime.unhealthy", { t: formatCooldown(runtime.cooldown_seconds) })}
+              </span>
+            )}
+            {runtime.failure_streak > 0 && (
+              <span className="rounded-full border border-amber-500/30 bg-amber-500/5 px-2 py-0.5 text-amber-400/90">
+                {t("wk.runtime.streak", { n: runtime.failure_streak })}
+              </span>
+            )}
+            {(runtime.cooldown_seconds > 0 || runtime.failure_streak > 0) && (
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => void handleResetCooldown()}
+                className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-primary transition-colors hover:bg-primary/20 disabled:opacity-50"
+              >
+                {resetting ? (
+                  <Loader2 className="size-2.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="size-2.5" />
+                )}
+                {t("wk.resetCooldown")}
+              </button>
+            )}
+          </div>
+        )}
+        {runtime && runtime.active_tasks.length > 0 && (
+          <div className="mt-1.5 truncate font-mono text-[11px] text-foreground/75">
+            {runtime.active_tasks
+              .map((task) => `${task.title} (${task.task_type})`)
+              .join(" · ")}
+          </div>
+        )}
         {result && (
           <div
             className={cn(
@@ -212,15 +300,20 @@ export function WorkerCard({ worker, onChanged, onEdit }: WorkerCardProps) {
           size="icon"
           className="text-muted-foreground hover:text-destructive"
           aria-label={t("wc.btn.delete")}
-          onClick={() => {
-            toast(t("wc.confirmDelete", { name: worker.name }), {
-              action: { label: t("wc.btn.delete"), onClick: handleDelete },
-            });
-          }}
+          onClick={() => setDeleteOpen(true)}
         >
           <Trash2 className="size-3.5" />
         </Button>
       </div>
+      <ConfirmDialog
+        open={deleteOpen}
+        onOpenChange={setDeleteOpen}
+        title={t("wc.btn.delete")}
+        description={t("wc.confirmDelete", { name: worker.name })}
+        confirmLabel={t("wc.btn.delete")}
+        destructive
+        onConfirm={handleDelete}
+      />
     </Card>
   );
 }

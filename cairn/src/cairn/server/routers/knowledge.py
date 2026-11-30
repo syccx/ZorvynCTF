@@ -76,7 +76,7 @@ def create_card(body: TechniqueCardRequest):
             (card_id, body.category, body.title, body.points, body.source_title, utcnow()),
         )
         record_event(conn, "technique.created", payload={"id": card_id, "category": body.category})
-        return _card_or_404(conn, card_id)
+        return _card_out(_card_or_404(conn, card_id))
 
 
 @router.put("/techniques/{card_id}")
@@ -89,7 +89,7 @@ def update_card(card_id: str, body: TechniqueCardRequest):
             "UPDATE technique_cards SET category = ?, title = ?, points = ?, source_title = ? WHERE id = ?",
             (body.category, body.title, body.points, body.source_title, card_id),
         )
-        return _card_or_404(conn, card_id)
+        return _card_out(_card_or_404(conn, card_id))
 
 
 @router.delete("/techniques/{card_id}", status_code=204)
@@ -99,12 +99,46 @@ def delete_card(card_id: str):
         conn.execute("DELETE FROM technique_cards WHERE id = ?", (card_id,))
 
 
+@router.post("/challenges/{challenge_id}/distill-card")
+def distill_challenge_card(challenge_id: str):
+    """手动触发将某道题已生成的 Write-up 蒸馏沉淀为知识库技巧卡。"""
+    with get_conn() as conn:
+        ch = conn.execute(
+            "SELECT id, title FROM challenges WHERE id = ?", (challenge_id,)
+        ).fetchone()
+        if ch is None:
+            raise HTTPException(404, "Challenge not found")
+        has_wp = conn.execute(
+            """
+            SELECT 1 FROM challenge_writeup_versions
+            WHERE challenge_id = ? AND LENGTH(TRIM(markdown)) > 0
+            LIMIT 1
+            """,
+            (challenge_id,),
+        ).fetchone() or conn.execute(
+            "SELECT 1 FROM challenge_writeups WHERE challenge_id = ? AND LENGTH(TRIM(markdown)) > 0",
+            (challenge_id,),
+        ).fetchone()
+        if has_wp is None:
+            raise HTTPException(409, "请先生成或编写该题的 Write-up，再沉淀技巧卡")
+    created = knowledge.distill_from_writeup(challenge_id)
+    return {"ok": True, "challenge_id": challenge_id, "created": created}
+
+
 # --------------------------------------------------------------------- KB 桥（P2/P3）
 
 def _challenge_query_text(row) -> str:
     """challenge 行 → 检索 query。SKILL.md 纪律：查证据（特征词），不查题名。"""
     parts = [row["description"] or "", row["title"] or ""]
     return " ".join(p for p in parts if p.strip())[:600]
+
+
+@router.get("/kb/stats")
+def kb_stats():
+    """返回外挂 Des-CTF-Knowledge 知识库的真实可用状态与条目统计。"""
+    from cairn.server import kb_bridge
+
+    return kb_bridge.get_stats()
 
 
 @router.get("/kb/hint")
@@ -144,7 +178,7 @@ def kb_hint(project_id: str | None = None, q: str | None = None):
 
     outcome = kb_bridge.search_sections(query, category)
     results = outcome.get("results") or []
-    block = kb_bridge.build_kb_hint(query, category)
+    block = kb_bridge.render_kb_hint(results)
     return {
         "kb_hint_available": bool(results),
         "query": query,

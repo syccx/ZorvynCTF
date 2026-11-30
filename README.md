@@ -1,6 +1,6 @@
 <div align="center">
 
-# CairnCTF
+# Zorvyn CTF 操作台
 
 ### AI 多智能体 CTF 攻坚控制台
 
@@ -23,7 +23,7 @@
 | 📊 仪表盘 | 比赛进度环、分类进度条、运行中任务、实时动态流（5s 轮询） |
 | 🤖 算力配置 | Anthropic / DeepSeek / Kimi / GLM / OpenAI 兼容 / **Ollama 本地离线** 等预设，API Key 在 UI 配置，**约 5 秒热生效**，无需重启 Dispatcher |
 | ⏯️ 生命周期 | 每题独立 启动 / 暂停 / 恢复 / 重开 / 删除，映射底层项目状态 |
-| 📝 WP 自动生成 | 攻坚记录 → 通俗中文 Writeup（LLM 生成 + 无模型兜底），单题导出 Word；赛事一键合并全部已解题 WP 为一个 .docx |
+| 📝 WP 自动生成 | 提交版 / 内部教学版 / 双版本独立生成，纳入有效步骤、实际 EXP、Flag 回显与截图；单题 Word、赛事 DOCX 与含图片的 ZIP 导出，详见 [WP 使用说明](docs/writeup-upgrade.md) |
 | 💬 AI 实时问答 | 题目详情页「AI 问答」标签：带着该题完整进度（描述/攻击图/时间线/提示/flag）向模型提问，历史持久化、支持追问（独立 120s 超时） |
 | 🐳 容器治理 | WP 完成自动删容器 + 详情页手动删除按钮 + 完成后动作 remove；启动健康检查失败**自动重试而非退出**（云 worker 断网/抖动自恢复） |
 | 🛡️ 数据安全 | SQLite WAL + busy_timeout；事件表 14 天保留期 + 每 6 小时周期清理；启动器每日自动备份数据库（保留 7 份） |
@@ -45,7 +45,7 @@
 前置要求：Docker Desktop（含 WSL2）或任意 Docker 环境。
 
 ```bash
-cd CairnCTF
+cd ZorvynCTF
 docker compose up -d --build
 ```
 
@@ -78,16 +78,16 @@ scripts\dev.bat --with-dispatcher   :: 再加 dispatcher
 
 ```bash
 # 终端 1：引擎（uv）
-cd CairnCTF/cairn
+cd ZorvynCTF/cairn
 uv run cairn serve --host 127.0.0.1
 
 # 终端 2：Web（pnpm）
-cd CairnCTF/web
+cd ZorvynCTF/web
 pnpm install
 pnpm dev          # http://localhost:3000
 
 # 终端 3：Dispatcher（配置已入数据库，无需 dispatch.yaml）
-cd CairnCTF/cairn
+cd ZorvynCTF/cairn
 uv run cairn dispatch --server http://127.0.0.1:8000
 ```
 
@@ -96,8 +96,8 @@ uv run cairn dispatch --server http://127.0.0.1:8000
 Windows 也可以一键拉起/停止（自动跳过已在运行的组件，可安全重复执行）：
 
 ```powershell
-CairnCTF\scripts\start-cairnctf.ps1   # server + dispatcher + web 三个窗口
-CairnCTF\scripts\stop-cairnctf.ps1    # 全部停止
+ZorvynCTF\scripts\start-cairnctf.ps1   # server + dispatcher + web 三个窗口
+ZorvynCTF\scripts\stop-cairnctf.ps1    # 全部停止
 ```
 
 ### Worker 镜像（容器模式必读）
@@ -122,7 +122,7 @@ docker tag ghcr.nju.edu.cn/oritera/cairn-worker-container:latest ghcr.io/oritera
 - 新增 CTF 域：`competitions` / `challenges` / `challenge_flags` 表与 REST 路由（`server/routers/ctf.py`）
 - 模型配置从 `dispatch.yaml` 迁移到数据库配置中心，UI 编辑、`GET /config/dispatch` 下发、Dispatcher 热加载
 - 新增事件流 `events` 表：题目/任务/项目事件统一入库，前端轮询展示；dispatcher 将 claude 的 stream-json 输出实时上报为 `task.output` 事件，题目详情页「实时过程」抽屉可实时观看 agent 思考与工具调用
-- 新增 AI Writeup：flag 标记正确后后台自动撰写通俗易懂的攻略（复用已配置的 worker 模型，无可用模型时退化为结构化复盘），存入 `challenge_writeups` 表；题目详情页「WP」标签页可预览（Markdown 渲染）并一键下载 Word 文档（`python-docx` 服务端排版，`GET /challenges/{id}/writeup.docx`），也可随时「重新生成」（异步任务，`POST` 入队 + `/writeup/status` 轮询）
+- AI Writeup：flag 标记正确后默认生成 `submit` 提交版；题目详情页可选择 `rookie` 内部教学版或 `both` 双版本。两份写作规则独立调用模型，按版本保存到 `challenge_writeup_versions`，旧单篇 WP 迁移为 `rookie`，`challenge_writeups` 保留兼容投影。支持截图预览、单题 Word 与赛事双版本导出，无可用模型时生成明确标注的证据摘录；参见 [WP 使用说明](docs/writeup-upgrade.md)。
 - 新增疑似 Flag 捕获：`GET /challenges/{id}/flag-candidates` 扫描 agent 实时输出与攻击图事实中的 flag 形态字符串，题目页自动浮出候选条，点击一键填入
 - 新增 `web/`：Next.js 15 + Tailwind v4 + shadcn/ui 暗色赛博风控制台（仪表盘 / 题目 / 算力 / 设置）
 - 新增 `scripts/start-cairnctf.ps1` / `stop-cairnctf.ps1`：Windows 一键拉起/停止 server + dispatcher + web（可重复执行，已在跑的组件自动跳过）
@@ -135,10 +135,20 @@ docker tag ghcr.nju.edu.cn/oritera/cairn-worker-container:latest ghcr.io/oritera
 
 原版说明见 [README.cairn.md](./README.cairn.md)。
 
+## 环境变量参考
+
+| 变量 | 作用 | 默认值 |
+| --- | --- | --- |
+| `CAIRN_ACCESS_TOKEN` | 可选访问口令；设置后开启服务端鉴权与 Web 解锁页，Dispatcher 自动携带 Bearer 凭证 | 空（本地免登录） |
+| `CAIRN_KB_ROOT` | 外挂 `Des-CTF-Knowledge` 知识库目录 | `~/.local/share/cairn/kb` |
+| `CAIRN_KB_WARMUP` | 设为 `0` 关闭启动时知识库索引预热（测试常用） | `1`（开启） |
+| `CAIRN_HOST_ATTACHMENTS_DIR` | Docker Compose 场景下宿主机侧附件目录路径，用于挂载给同级 Worker 容器 | 空（直用本地路径） |
+| `CAIRN_SERVER_URL` | Next.js BFF 代理上游地址 | `http://127.0.0.1:8000` |
+
 ## 目录结构
 
 ```
-CairnCTF/
+Zorvyn CTF 操作台/
 ├── cairn/               # Python 引擎（FastAPI server + dispatcher）
 │   └── src/cairn/
 │       ├── server/      #   API、SQLite、CTF/配置/事件路由
@@ -154,8 +164,8 @@ CairnCTF/
 本项目是 [oritera/Cairn](https://github.com/oritera/Cairn) 的衍生作品，沿用 **AGPL-3.0** 许可证（见 [LICENSE](./LICENSE)）。
 
 ```
-CairnCTF — AI multi-agent CTF console
-Copyright (C) 2025 CairnCTF contributors
+Zorvyn CTF 操作台 — AI multi-agent CTF console
+Copyright (C) 2025 Zorvyn CTF 操作台 contributors
 Copyright (C) 2025 oritera / Cairn contributors
 
 This program is free software: you can redistribute it and/or modify

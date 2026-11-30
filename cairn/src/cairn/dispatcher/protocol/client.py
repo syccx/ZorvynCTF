@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 import logging
+import os
 import threading
 
 from pydantic import TypeAdapter
@@ -37,15 +38,16 @@ class CairnClient:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._summary_adapter = TypeAdapter(list[ProjectSummary])
-        self._local = threading.local()
-        self._sessions: dict[int, requests.Session] = {}
-        self._sessions_lock = threading.Lock()
+        # 单一进程级共享 Session（urllib3 连接池本身线程安全），避免短命心跳/读流线程
+        # 按 thread_ident 无限累积 Session 与 TCP FD 泄露。
+        self._session_lock = threading.Lock()
+        self._shared_session: requests.Session | None = None
 
     def close(self) -> None:
-        with self._sessions_lock:
-            sessions = list(self._sessions.values())
-            self._sessions.clear()
-        for session in sessions:
+        with self._session_lock:
+            session = self._shared_session
+            self._shared_session = None
+        if session is not None:
             session.close()
 
     def list_projects(self) -> list[ProjectSummary]:
@@ -62,6 +64,9 @@ class CairnClient:
         response = self._session().get(self._url("/settings"), timeout=self._timeout)
         response.raise_for_status()
         return Settings.model_validate(response.json())
+
+    def upload_solve_evidence(self, project_id: str, payload: dict[str, Any]) -> ApiResult:
+        return self._request_json("POST", f"/projects/{project_id}/solve-evidence", json=payload)
 
     def export_project(self, project_id: str) -> str:
         response = self._session().get(
@@ -129,7 +134,17 @@ class CairnClient:
         return list(response.json())
 
     def get_dispatch_config(self) -> ApiResult:
-        return self._request_json("GET", "/config/dispatch", json={})
+        return self._request_json("GET", "/config/dispatch")
+
+    def get_retry_state(self) -> ApiResult:
+        return self._request_json("GET", "/dispatcher/retry-state")
+
+    def set_retry_state(self, entries: list[dict[str, Any]]) -> ApiResult:
+        return self._request_json(
+            "PUT",
+            "/dispatcher/retry-state",
+            json={"entries": entries},
+        )
 
     def post_event(
         self,
@@ -149,11 +164,21 @@ class CairnClient:
             },
         )
 
-    def heartbeat(self, project_id: str, intent_id: str, worker: str) -> ApiResult:
+    def heartbeat(
+        self,
+        project_id: str,
+        intent_id: str,
+        worker: str,
+        *,
+        renew_only: bool = False,
+    ) -> ApiResult:
+        payload: dict[str, Any] = {"worker": worker}
+        if renew_only:
+            payload["renew_only"] = True
         return self._request_json(
             "POST",
             f"/projects/{project_id}/intents/{intent_id}/heartbeat",
-            json={"worker": worker},
+            json=payload,
         )
 
     def claim_reason(self, project_id: str, worker: str, trigger: str) -> ApiResult:
@@ -184,11 +209,28 @@ class CairnClient:
             json={"worker": worker},
         )
 
-    def conclude(self, project_id: str, intent_id: str, worker: str, description: str) -> ApiResult:
+    def conclude(
+        self,
+        project_id: str,
+        intent_id: str,
+        worker: str,
+        description: str,
+        terminal_reason: str | None = None,
+    ) -> ApiResult:
+        body: dict[str, Any] = {"worker": worker, "description": description}
+        if terminal_reason:
+            body["terminal_reason"] = terminal_reason
         return self._request_json(
             "POST",
             f"/projects/{project_id}/intents/{intent_id}/conclude",
-            json={"worker": worker, "description": description},
+            json=body,
+        )
+
+    def update_plan_todo(self, project_id: str, items: list[dict[str, Any]]) -> ApiResult:
+        return self._request_json(
+            "PUT",
+            f"/projects/{project_id}/todo",
+            json={"items": items},
         )
 
     def complete(self, project_id: str, from_ids: list[str], description: str, worker: str) -> ApiResult:
@@ -205,35 +247,48 @@ class CairnClient:
             json={"from": from_ids, "description": description, "creator": creator, "worker": None},
         )
 
-    def _request_json(self, method: str, path: str, json: dict[str, Any]) -> ApiResult:
+    def _request_json(self, method: str, path: str, json: dict[str, Any] | None = None) -> ApiResult:
+        request_kwargs: dict[str, Any] = {"timeout": self._timeout}
+        if json is not None:
+            request_kwargs["json"] = json
         try:
             response = self._session().request(
                 method,
                 self._url(path),
-                json=json,
-                timeout=self._timeout,
+                **request_kwargs,
             )
         except requests.RequestException as exc:
             LOG.warning("request failed method=%s path=%s error=%s", method, path, exc)
             return ApiResult(status_code=0, text=str(exc))
         data: Any | None = None
         if response.headers.get("content-type", "").startswith("application/json"):
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                LOG.warning(
+                    "invalid json response method=%s path=%s status=%s error=%s",
+                    method,
+                    path,
+                    response.status_code,
+                    exc,
+                )
         return ApiResult(status_code=response.status_code, data=data, text=response.text)
 
     def _url(self, path: str) -> str:
         return f"{self._base_url}{path}"
 
     def _session(self) -> requests.Session:
-        session = getattr(self._local, "session", None)
+        session = self._shared_session
         if session is not None:
             return session
-
-        session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64, pool_block=False)
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-        self._local.session = session
-        with self._sessions_lock:
-            self._sessions[threading.get_ident()] = session
-        return session
+        with self._session_lock:
+            if self._shared_session is None:
+                created = requests.Session()
+                token = os.environ.get("CAIRN_ACCESS_TOKEN", "").strip()
+                if token:
+                    created.headers["Authorization"] = f"Bearer {token}"
+                adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64, pool_block=False)
+                created.mount("http://", adapter)
+                created.mount("https://", adapter)
+                self._shared_session = created
+            return self._shared_session

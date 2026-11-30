@@ -21,7 +21,11 @@ Only return the following after you have confirmed that Goal has been satisfied:
 - Output `complete` only if Goal has already been definitively achieved in this session. If Goal is not yet achieved, do not output `complete`, do not summarize partial progress as completion, and keep working until a conclude-phase instruction replaces this task.
 - `fact.description` must clearly state the confirmed key objective results. For example, in a CTF scenario, it may include multiple flags, shells, privilege proofs, key exploitation results, and similar evidence.
 - `complete.description` should explain why the currently confirmed results are sufficient to prove that Goal has been achieved.
-- Do not put long data blobs in `description`. Long data should be placed in a file and referenced from `description` instead.
+- Do not put long data blobs in `description`. Long data should be placed in a file under `/home/kali/workspace` and referenced from `description` instead.
+- Start fast and structured: if `/home/kali/attachments` has files, run `ctf-recon /home/kali/attachments` first; if a remote URL is given, fingerprint headers/routes/source before launching heavy scans. Always set explicit timeouts on network/solver commands (`curl --max-time`, `timeout`, Python `timeout=`).
+- Anti-loop discipline: if the exact same approach or error fails twice with no new signal, pivot to a different hypothesis rather than endlessly retrying minor tweaks.
+- Multi-stage & anti-bloat discipline: for straightforward single-path challenges, drive straight to the flag. When a challenge clearly contains ≥2 independent sub-puzzles (e.g. QR assembly + PNG repair, or multiple separate stages), do NOT sink the whole bootstrap session repeatedly retrying one stalled sub-puzzle — after 2 failed attempts on one sub-puzzle, save partial scripts/artifacts under `/home/kali/workspace/`, record the exact blocker, and immediately test the other sub-puzzle so conclude/reason can split remaining work into parallel Explore workers cleanly.
+- Web evidence screenshots: for Web challenges where `playwright-cli` is available, capture 1–2 real browser screenshots of key pages (e.g., landing page / exploit result / flag page) into `/home/kali/workspace/screenshots/` before concluding (`mkdir -p /home/kali/workspace/screenshots && playwright-cli open "<url>" && playwright-cli screenshot --filename=/home/kali/workspace/screenshots/01_page.png && playwright-cli close`) so the write-up automatically embeds real screenshots.
 
 # Context
 ## Origin

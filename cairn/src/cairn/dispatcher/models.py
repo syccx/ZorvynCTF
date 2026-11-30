@@ -15,6 +15,9 @@ class RunningTask:
     fact_count: int | None = None
     hint_count: int | None = None
     open_intent_count: int | None = None
+    # Stable snapshot key used for per-intent/reason retry budgets. It is an
+    # in-memory guard and is intentionally reset when Dispatcher restarts.
+    graph_signature: str | None = None
 
 
 @dataclass(slots=True)

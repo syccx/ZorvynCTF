@@ -12,16 +12,25 @@ import re
 from io import BytesIO
 
 from docx import Document
+from docx.image.exceptions import (
+    InvalidImageStreamError,
+    UnexpectedEndOfFileError,
+    UnrecognizedImageError,
+)
 from docx.enum.text import WD_LINE_SPACING
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
 
+from cairn.server.writeup_assets import IMAGE_RE, ImageResolver
+
 _BODY_CN_FONT = "微软雅黑"
 _CODE_FONT = "Consolas"
 _ACCENT = RGBColor(0x0E, 0x74, 0x90)  # deep cyan, matches the console theme
 
-_INLINE_RE = re.compile(r"(\*\*.+?\*\*|`[^`]+`|\*[^*\s][^*]*\*)")
+_INLINE_RE = re.compile(
+    rf"{IMAGE_RE.pattern}|\*\*.+?\*\*|`[^`]+`|\*[^*\s][^*]*\*"
+)
 
 
 def _set_run_font(run, *, code: bool = False, bold: bool | None = None) -> None:
@@ -51,11 +60,35 @@ def _shade(paragraph, fill: str) -> None:
     ppr.append(shd)
 
 
-def _add_inline(paragraph, text: str) -> None:
-    for part in _INLINE_RE.split(text):
-        if not part:
-            continue
-        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+def _add_image(paragraph, match: re.Match[str], image_resolver: ImageResolver | None) -> None:
+    source = match.group("source").removeprefix("<").removesuffix(">")
+    path = image_resolver(source) if image_resolver else None
+    if path is not None:
+        try:
+            picture = paragraph.add_run().add_picture(str(path))
+            section = paragraph.part.document.sections[0]
+            max_width = section.page_width - section.left_margin - section.right_margin
+            if picture.width > max_width:
+                picture.height = int(picture.height * max_width / picture.width)
+                picture.width = max_width
+            picture._inline.docPr.set("descr", match.group("alt"))
+            return
+        except (OSError, ValueError, InvalidImageStreamError,
+                UnrecognizedImageError, UnexpectedEndOfFileError):
+            pass  # Missing/corrupt evidence must not abort an otherwise usable WP.
+    _set_run_font(paragraph.add_run(f"[图片：{match.group('alt') or source}]"))
+
+
+def _add_inline(paragraph, text: str, image_resolver: ImageResolver | None = None) -> None:
+    cursor = 0
+    for match in _INLINE_RE.finditer(text):
+        if match.start() > cursor:
+            _set_run_font(paragraph.add_run(text[cursor:match.start()]))
+        part = match.group(0)
+        image_match = IMAGE_RE.fullmatch(part)
+        if image_match:
+            _add_image(paragraph, image_match, image_resolver)
+        elif part.startswith("**") and part.endswith("**") and len(part) > 4:
             _set_run_font(paragraph.add_run(part[2:-2]), bold=True)
         elif part.startswith("`") and part.endswith("`") and len(part) > 2:
             _set_run_font(paragraph.add_run(part[1:-1]), code=True)
@@ -65,6 +98,9 @@ def _add_inline(paragraph, text: str) -> None:
             run.font.italic = True
         else:
             _set_run_font(paragraph.add_run(part))
+        cursor = match.end()
+    if cursor < len(text):
+        _set_run_font(paragraph.add_run(text[cursor:]))
 
 
 def _add_heading(doc: Document, text: str, level: int) -> None:
@@ -104,7 +140,7 @@ def _is_table_separator(line: str) -> bool:
     return bool(re.fullmatch(r"\|?[\s:|-]+\|?", line)) and "-" in line
 
 
-def _add_table(doc: Document, rows: list[list[str]]) -> None:
+def _add_table(doc: Document, rows: list[list[str]], image_resolver: ImageResolver | None = None) -> None:
     if not rows:
         return
     width = max(len(row) for row in rows)
@@ -120,10 +156,12 @@ def _add_table(doc: Document, rows: list[list[str]]) -> None:
                 run = paragraph.add_run(text)
                 _set_run_font(run, bold=True)
             else:
-                _add_inline(paragraph, text)
+                _add_inline(paragraph, text, image_resolver)
 
 
-def markdown_to_docx(title: str, subtitle: str, markdown: str) -> Document:
+def markdown_to_docx(
+    title: str, subtitle: str, markdown: str, *, image_resolver: ImageResolver | None = None
+) -> Document:
     """Build a styled Word document: cover heading + converted markdown body."""
     doc = Document()
 
@@ -164,10 +202,14 @@ def markdown_to_docx(title: str, subtitle: str, markdown: str) -> Document:
         line = lines[index]
         stripped = line.strip()
 
-        if stripped.startswith("```"):
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            fence = fence_match.group(1)
             code_lines: list[str] = []
             index += 1
-            while index < len(lines) and not lines[index].strip().startswith("```"):
+            while index < len(lines) and not re.fullmatch(
+                rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", lines[index].strip()
+            ):
                 code_lines.append(lines[index])
                 index += 1
             index += 1  # closing fence
@@ -181,7 +223,7 @@ def markdown_to_docx(title: str, subtitle: str, markdown: str) -> Document:
                 if not _is_table_separator(row_line):
                     table_rows.append(_split_table_row(row_line))
                 index += 1
-            _add_table(doc, table_rows)
+            _add_table(doc, table_rows, image_resolver)
             continue
 
         heading_match = re.match(r"^(#{1,6})\s+(.*)$", stripped)
@@ -200,7 +242,7 @@ def markdown_to_docx(title: str, subtitle: str, markdown: str) -> Document:
         bullet_match = re.match(r"^[-*]\s+(.*)$", stripped)
         if bullet_match:
             paragraph = doc.add_paragraph(style="List Bullet")
-            _add_inline(paragraph, bullet_match.group(1))
+            _add_inline(paragraph, bullet_match.group(1), image_resolver)
             index += 1
             continue
 
@@ -212,7 +254,7 @@ def markdown_to_docx(title: str, subtitle: str, markdown: str) -> Document:
             paragraph.paragraph_format.left_indent = Pt(18)
             run = paragraph.add_run(f"{ordered_match.group(1)}. ")
             _set_run_font(run, bold=True)
-            _add_inline(paragraph, ordered_match.group(2))
+            _add_inline(paragraph, ordered_match.group(2), image_resolver)
             index += 1
             continue
 
@@ -220,7 +262,7 @@ def markdown_to_docx(title: str, subtitle: str, markdown: str) -> Document:
         if quote_match:
             paragraph = doc.add_paragraph()
             paragraph.paragraph_format.left_indent = Pt(12)
-            _add_inline(paragraph, quote_match.group(1))
+            _add_inline(paragraph, quote_match.group(1), image_resolver)
             for run in paragraph.runs:
                 run.font.italic = True
                 run.font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
@@ -233,13 +275,15 @@ def markdown_to_docx(title: str, subtitle: str, markdown: str) -> Document:
             continue
 
         paragraph = doc.add_paragraph()
-        _add_inline(paragraph, stripped)
+        _add_inline(paragraph, stripped, image_resolver)
         index += 1
 
     return doc
 
 
-def docx_bytes(title: str, subtitle: str, markdown: str) -> bytes:
+def docx_bytes(
+    title: str, subtitle: str, markdown: str, *, image_resolver: ImageResolver | None = None
+) -> bytes:
     buffer = BytesIO()
-    markdown_to_docx(title, subtitle, markdown).save(buffer)
+    markdown_to_docx(title, subtitle, markdown, image_resolver=image_resolver).save(buffer)
     return buffer.getvalue()

@@ -45,7 +45,7 @@ def _create_solved_challenge(client: TestClient) -> str:
 def _await_writeup(client: TestClient, challenge_id: str, tries: int = 100):
     for _ in range(tries):
         probe = client.get(f"/challenges/{challenge_id}/writeup")
-        if probe.status_code == 200:
+        if probe.status_code == 200 and probe.json()['markdown'] and not writeup_service.is_generating(challenge_id):
             return probe.json()
         time.sleep(0.05)
     return None
@@ -116,7 +116,7 @@ def test_writeup_roundtrip_with_mocked_llm(client: TestClient, monkeypatch) -> N
         lambda: [("glm-4.6", {"ANTHROPIC_BASE_URL": "http://x", "ANTHROPIC_MODEL": "glm-4.6"})],
     )
     monkeypatch.setattr(
-        writeup_service, "call_worker_llm", lambda env, prompt: markdown
+        writeup_service, "call_worker_llm", lambda env, prompt, **kwargs: markdown
     )
 
     # POST 只是入队（202），真正内容稍后经 GET 可见。
@@ -158,7 +158,7 @@ def test_writeup_endpoints_404_without_generation(client: TestClient) -> None:
 
     status = client.get(f"/challenges/{challenge_id}/writeup/status")
     assert status.status_code == 200
-    assert status.json() == {"status": "idle", "has_writeup": False}
+    assert status.json() == {"status": "idle", "has_writeup": False, 'generating_modes':[], 'variants':{}}
 
 
 def test_writeup_generation_is_single_flight(client: TestClient, monkeypatch) -> None:
@@ -282,6 +282,7 @@ def test_flag_candidates_scan_output_and_facts(client: TestClient) -> None:
         json={"flag": "CTF2{b9244047-aaaa}", "result": "correct"},
     )
     assert client.get(f"/challenges/{challenge_id}/flag-candidates").json() == []
+    assert _await_writeup(client, challenge_id) is not None
 
 
 def test_docx_converter_renders_markdown_subset() -> None:
@@ -440,6 +441,7 @@ def _prepare_archive_competition(client: TestClient) -> dict:
 
     with get_conn() as conn:
         conn.execute("DELETE FROM challenge_writeups WHERE challenge_id = ?", (no_wp,))
+        conn.execute("DELETE FROM challenge_writeup_versions WHERE challenge_id = ?", (no_wp,))
     # 有 WP 的题传一个附件
     assert (
         client.post(
@@ -523,5 +525,134 @@ def test_export_archive_duplicate_titles_get_distinct_folders(
 
     response = client.get(f"/competitions/{competition['id']}/export-archive.zip")
     zf = zipfile.ZipFile(BytesIO(response.content))
-    folders = {n.split("/")[1] for n in zf.namelist() if "/" in n}
+    folders = {n.split("/")[1] for n in zf.namelist() if n.count('/') >= 2}
     assert folders == {"同名题", "同名题(2)"}
+
+
+# ------------------------------------------------- 效果归因（2026-11-19）
+
+def test_build_prompt_includes_injected_cards_section() -> None:
+    """context 里有注入卡时，WP prompt 带上「攻坚时注入的技法卡」字段。"""
+    context = {
+        "challenge": {"title": "t", "category": "web", "difficulty": None,
+                      "points": 100, "description": "", "env_url": "",
+                      "goal_text": "", "solved_at": None, "id": "ch1"},
+        "facts": [], "intents": [], "hints": [], "flags": [],
+        "event_digest": {}, "recent_outcomes": [],
+        "injected_cards": [{"id": "kb_t004-ssti", "title": "SSTI 引擎识别"}],
+    }
+    prompt = writeup_service.build_prompt(context)
+    assert "攻坚时注入的技法卡" in prompt
+    assert "SSTI 引擎识别" in prompt
+
+
+def test_build_prompt_omits_cards_section_when_empty() -> None:
+    """没有注入卡记录时不带该字段（旧题/手动题不受影响）。"""
+    context = {
+        "challenge": {"title": "t", "category": "web", "difficulty": None,
+                      "points": 100, "description": "", "env_url": "",
+                      "goal_text": "", "solved_at": None, "id": "ch1"},
+        "facts": [], "intents": [], "hints": [], "flags": [],
+        "event_digest": {}, "recent_outcomes": [],
+    }
+    prompt = writeup_service.build_prompt(context)
+    assert "攻坚时注入的技法卡" not in prompt
+
+
+def test_techniques_injection_recorded_for_attribution(client: TestClient) -> None:
+    """export?format=techniques 注入选卡后落 technique.injected 事件。"""
+    comp = client.post("/competitions", json={"name": "Attr CTF", "notes": ""}).json()["id"]
+    challenge = client.post(
+        "/challenges",
+        json={"competition_id": comp, "title": "A", "category": "web",
+              "points": 100, "description": "", "env_url": "", "goal_text": ""},
+    ).json()
+    project_id = challenge["project_id"]
+    with db.get_conn() as conn:
+        for i in range(12):
+            conn.execute(
+                "INSERT INTO technique_cards (id, category, title, points, times_used, created_at)"
+                " VALUES (?, 'web', ?, 'p', 0, '2026-01-01T00:00:00Z')",
+                (f"tc{i:03d}", f"卡{i}"),
+            )
+        conn.commit()
+
+    resp = client.get(f"/projects/{project_id}/export", params={"format": "techniques"})
+    assert resp.status_code == 200
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT payload FROM events WHERE project_id = ? AND kind = 'technique.injected'",
+            (project_id,),
+        ).fetchall()
+    assert len(rows) == 1
+    import json as _json
+    payload = _json.loads(rows[0]["payload"])
+    assert payload["category"] == "web"
+    assert 1 <= len(payload["card_ids"]) <= 3
+    assert len(payload["card_ids"]) == len(payload["card_titles"])
+
+
+def test_gather_context_dedupes_injected_cards(client: TestClient) -> None:
+    """多轮注入同一张卡 → gather_context 去重保序。"""
+    from cairn.server.services import record_event
+
+    comp = client.post("/competitions", json={"name": "Dedup CTF", "notes": ""}).json()["id"]
+    challenge = client.post(
+        "/challenges",
+        json={"competition_id": comp, "title": "B", "category": "web",
+              "points": 100, "description": "", "env_url": "", "goal_text": ""},
+    ).json()
+    project_id = challenge["project_id"]
+    with db.get_conn() as conn:
+        for i in range(3):  # 三轮注入，tc000 重复出现
+            record_event(
+                conn, "technique.injected", project_id=project_id,
+                payload={"card_ids": ["tc000", f"tc{i+1:03d}"],
+                         "card_titles": ["卡零", f"卡{i+1}"], "category": "web"},
+            )
+        conn.commit()
+
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT * FROM challenges WHERE id = ?", (challenge["id"],)).fetchone()
+        context = writeup_service.gather_context(conn, row)
+    ids = [card["id"] for card in context["injected_cards"]]
+    assert ids == ["tc000", "tc001", "tc002", "tc003"]
+
+
+def test_gather_context_ignores_malformed_injected_card_payloads(client: TestClient) -> None:
+    from cairn.server.services import record_event
+
+    comp = client.post("/competitions", json={"name": "Malformed CTF", "notes": ""}).json()["id"]
+    challenge = client.post(
+        "/challenges",
+        json={"competition_id": comp, "title": "C", "category": "web", "points": 100,
+              "description": "", "env_url": "", "goal_text": ""},
+    ).json()
+    with db.get_conn() as conn:
+        record_event(conn, "technique.injected", project_id=challenge["project_id"],
+                     payload={"card_ids": None, "card_titles": 7})
+        record_event(conn, "technique.injected", project_id=challenge["project_id"],
+                     payload=["not", "an", "object"])
+        row = conn.execute("SELECT * FROM challenges WHERE id = ?", (challenge["id"],)).fetchone()
+        context = writeup_service.gather_context(conn, row)
+    assert context["injected_cards"] == []
+
+
+def test_gather_context_caps_injected_cards(client: TestClient) -> None:
+    from cairn.server.services import record_event
+
+    comp = client.post("/competitions", json={"name": "Large CTF", "notes": ""}).json()["id"]
+    challenge = client.post(
+        "/challenges",
+        json={"competition_id": comp, "title": "D", "category": "web", "points": 100,
+              "description": "", "env_url": "", "goal_text": ""},
+    ).json()
+    with db.get_conn() as conn:
+        record_event(
+            conn, "technique.injected", project_id=challenge["project_id"],
+            payload={"card_ids": [f"tc{i}" for i in range(100)],
+                     "card_titles": [f"card {i}" for i in range(100)]},
+        )
+        row = conn.execute("SELECT * FROM challenges WHERE id = ?", (challenge["id"],)).fetchone()
+        context = writeup_service.gather_context(conn, row)
+    assert len(context["injected_cards"]) <= writeup_service.MAX_WRITEUP_INJECTED_CARDS

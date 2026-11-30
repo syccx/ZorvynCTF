@@ -43,6 +43,8 @@ class StagnationSettings:
     enabled: bool = True
     no_progress_minutes: int = 120
     inject_hint: bool = True
+    max_cost_usd_per_challenge: float = 0.0
+    max_intents_per_challenge: int = 0
 
     @classmethod
     def from_config_row(cls, row: sqlite3.Row | None) -> "StagnationSettings":
@@ -61,10 +63,20 @@ class StagnationSettings:
         stagnation = data.get("stagnation") if isinstance(data, dict) else None
         if not isinstance(stagnation, dict):
             return cls()
+        try:
+            max_cost = max(0.0, float(stagnation.get("max_cost_usd_per_challenge", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            max_cost = 0.0
+        try:
+            max_intents = max(0, int(stagnation.get("max_intents_per_challenge", 0) or 0))
+        except (TypeError, ValueError):
+            max_intents = 0
         return cls(
             enabled=bool(stagnation.get("enabled", True)),
             no_progress_minutes=max(10, int(stagnation.get("no_progress_minutes", 120))),
             inject_hint=bool(stagnation.get("inject_hint", True)),
+            max_cost_usd_per_challenge=max_cost,
+            max_intents_per_challenge=max_intents,
         )
 
 
@@ -81,7 +93,8 @@ def find_stagnant_projects(conn: sqlite3.Connection, settings: StagnationSetting
         WITH progress AS (
             SELECT project_id, MAX(created_at) AS last_progress_at
             FROM events
-            WHERE kind IN ('intent.concluded', 'hint.created', 'project.reopened', 'project.created')
+            WHERE kind IN ('intent.concluded', 'project.reopened', 'project.created')
+               OR (kind = 'hint.created' AND payload NOT LIKE '%"creator": "watchdog"%' AND payload NOT LIKE '%"creator":"watchdog"%')
             GROUP BY project_id
         ),
         alerted AS (
@@ -179,6 +192,96 @@ def handle_stagnant_projects(conn: sqlite3.Connection, settings: StagnationSetti
         )
         alerted.append(entry)
     return alerted
+
+
+def enforce_project_budget(
+    conn: sqlite3.Connection, project_id: str, settings: StagnationSettings | None = None
+) -> dict | None:
+    """Check one active project against configured cost/intent caps; pause if exceeded."""
+    if settings is None:
+        settings = StagnationSettings.from_config_row(
+            conn.execute("SELECT config_json FROM settings WHERE rowid = 1").fetchone()
+        )
+    if settings.max_cost_usd_per_challenge <= 0 and settings.max_intents_per_challenge <= 0:
+        return None
+    proj = conn.execute(
+        "SELECT id, title, status FROM projects WHERE id = ?", (project_id,)
+    ).fetchone()
+    if proj is None or proj["status"] != "active":
+        return None
+    ch = conn.execute(
+        "SELECT id, solved_at FROM challenges WHERE project_id = ?", (project_id,)
+    ).fetchone()
+    if ch is not None and ch["solved_at"] is not None:
+        return None
+
+    cost_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(json_extract(payload, '$.cost_usd')), 0) AS total_cost
+        FROM events
+        WHERE project_id = ? AND kind = 'task.usage'
+        """,
+        (project_id,),
+    ).fetchone()
+    total_cost = round(float(cost_row["total_cost"] or 0.0), 4)
+    intent_count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM intents WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+    )
+
+    reason: str | None = None
+    if settings.max_cost_usd_per_challenge > 0 and total_cost >= settings.max_cost_usd_per_challenge:
+        reason = "cost_usd"
+    elif settings.max_intents_per_challenge > 0 and intent_count >= settings.max_intents_per_challenge:
+        reason = "max_intents"
+    if reason is None:
+        return None
+
+    conn.execute("UPDATE projects SET status = 'stopped' WHERE id = ? AND status = 'active'", (project_id,))
+    challenge_id = ch["id"] if ch is not None else None
+    payload = {
+        "title": proj["title"],
+        "reason": reason,
+        "cost_usd": total_cost,
+        "max_cost_usd": settings.max_cost_usd_per_challenge,
+        "intent_count": intent_count,
+        "max_intents": settings.max_intents_per_challenge,
+    }
+    record_event(
+        conn,
+        "project.budget_exceeded",
+        project_id=project_id,
+        challenge_id=challenge_id,
+        payload=payload,
+    )
+    hint_msg = (
+        f"[budget-guard] 该题已触发熔断并自动暂停（"
+        f"累计费用 ${total_cost:.4f}"
+        + (f" / 上限 ${settings.max_cost_usd_per_challenge:.2f}" if settings.max_cost_usd_per_challenge > 0 else "")
+        + f"，累计意图 {intent_count}"
+        + (f" / 上限 {settings.max_intents_per_challenge}" if settings.max_intents_per_challenge > 0 else "")
+        + "）。如需继续，请提高预算上限后手动恢复。"
+    )
+    conn.execute(
+        "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
+        (next_hint_id(conn, project_id), project_id, hint_msg, utcnow()),
+    )
+    LOG.warning("project paused by budget guard project=%s reason=%s cost=%s intents=%s", project_id, reason, total_cost, intent_count)
+    return {"project_id": project_id, **payload}
+
+
+def handle_budget_limits(conn: sqlite3.Connection, settings: StagnationSettings) -> list[dict]:
+    """Periodic sweep enforcing per-challenge cost/intent caps across all active projects."""
+    if settings.max_cost_usd_per_challenge <= 0 and settings.max_intents_per_challenge <= 0:
+        return []
+    rows = conn.execute("SELECT id FROM projects WHERE status = 'active'").fetchall()
+    paused: list[dict] = []
+    for row in rows:
+        hit = enforce_project_budget(conn, row["id"], settings)
+        if hit is not None:
+            paused.append(hit)
+    return paused
 
 
 def _minutes_between(start: str | None, end: str) -> float | None:

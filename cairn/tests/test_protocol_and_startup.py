@@ -15,7 +15,7 @@ def test_client_request_failure_returns_status_zero() -> None:
             raise requests.ConnectionError("offline")
 
     client = CairnClient("http://server/")
-    client._local.session = Session()
+    client._shared_session = Session()
 
     result = client.create_intent("proj_001", ["f001"], "investigate", "reasoner")
 

@@ -70,6 +70,9 @@ class LocalBackend:
     def needs_stopped_cleanup(self, project_id: str) -> bool:
         return False
 
+    def needs_orphan_cleanup(self, name: str) -> bool:
+        return False
+
     def cleanup_completed(self, project_id: str) -> bool:
         if self._config.completed_action == "remove":
             project_dir = self._project_dir(project_id)
@@ -78,6 +81,9 @@ class LocalBackend:
         return True
 
     def cleanup_stopped(self, project_id: str) -> bool:
+        return True
+
+    def cleanup_orphan(self, name: str) -> bool:
         return True
 
     def managed_container_names(self) -> list[str]:

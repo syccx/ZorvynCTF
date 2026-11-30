@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS projects (
     reason_trigger TEXT,
     reason_started_at TEXT,
     reason_last_heartbeat_at TEXT,
-    category TEXT
+    category TEXT,
+    priority INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS facts (
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS intents (
     last_heartbeat_at TEXT,
     created_at TEXT NOT NULL,
     concluded_at TEXT,
+    terminal_reason TEXT,
     PRIMARY KEY (id, project_id)
 );
 
@@ -67,6 +69,26 @@ CREATE TABLE IF NOT EXISTS hints (
     created_at TEXT NOT NULL,
     PRIMARY KEY (id, project_id)
 );
+
+CREATE TABLE IF NOT EXISTS http_traffic (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    challenge_id TEXT,
+    method TEXT NOT NULL,
+    url TEXT NOT NULL,
+    host TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '/',
+    status_code INTEGER NOT NULL DEFAULT 0,
+    req_headers TEXT NOT NULL DEFAULT '',
+    req_body TEXT NOT NULL DEFAULT '',
+    resp_headers TEXT NOT NULL DEFAULT '',
+    resp_body TEXT NOT NULL DEFAULT '',
+    resp_length INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_http_traffic_project ON http_traffic(project_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY,
@@ -123,10 +145,21 @@ CREATE INDEX IF NOT EXISTS idx_events_challenge_id ON events(challenge_id);
 --（实测 50 万行时 sweep 20.6ms → 有索引 0.02ms）。
 CREATE INDEX IF NOT EXISTS idx_events_kind_id ON events(kind, id);
 
+CREATE TABLE IF NOT EXISTS dispatcher_retry_state (
+    state_type TEXT NOT NULL,
+    state_key TEXT NOT NULL,
+    graph_signature TEXT,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    retry_after REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (state_type, state_key)
+);
+
 CREATE TABLE IF NOT EXISTS competitions (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     notes TEXT NOT NULL DEFAULT '',
+    flag_prefix TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -141,6 +174,7 @@ CREATE TABLE IF NOT EXISTS challenges (
     description TEXT NOT NULL DEFAULT '',
     env_url TEXT NOT NULL DEFAULT '',
     goal_text TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0,
     solved_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -177,6 +211,36 @@ CREATE TABLE IF NOT EXISTS challenge_qa (
 CREATE INDEX IF NOT EXISTS idx_challenge_qa_challenge
     ON challenge_qa(challenge_id, id);
 
+CREATE TABLE IF NOT EXISTS challenge_writeup_versions (
+    challenge_id TEXT NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK (mode IN ('submit', 'rookie')),
+    markdown TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    generated_by TEXT NOT NULL DEFAULT 'fallback',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ready',
+    error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (challenge_id, mode)
+);
+
+CREATE TABLE IF NOT EXISTS challenge_solve_evidence (
+    challenge_id TEXT NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (challenge_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS challenge_writeup_assets (
+    challenge_id TEXT NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (challenge_id, filename)
+);
+
 CREATE TABLE IF NOT EXISTS challenge_attachments (
     id TEXT PRIMARY KEY,
     challenge_id TEXT NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
@@ -193,6 +257,7 @@ CREATE TABLE IF NOT EXISTS technique_cards (
     title TEXT NOT NULL,
     points TEXT NOT NULL,
     source_challenge_id TEXT REFERENCES challenges(id) ON DELETE SET NULL,
+    source_challenge_key TEXT,
     source_title TEXT NOT NULL DEFAULT '',
     origin TEXT NOT NULL DEFAULT 'llm',
     times_used INTEGER NOT NULL DEFAULT 0,
@@ -201,6 +266,23 @@ CREATE TABLE IF NOT EXISTS technique_cards (
 
 CREATE INDEX IF NOT EXISTS idx_technique_cards_category
     ON technique_cards(category, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_facts_project_id
+    ON facts(project_id);
+CREATE INDEX IF NOT EXISTS idx_intents_project_open
+    ON intents(project_id, to_fact_id, worker);
+CREATE INDEX IF NOT EXISTS idx_hints_project_created
+    ON hints(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_events_project_kind_id
+    ON events(project_id, kind, id);
+CREATE INDEX IF NOT EXISTS idx_events_created_at
+    ON events(created_at);
+CREATE INDEX IF NOT EXISTS idx_challenges_competition_id
+    ON challenges(competition_id);
+CREATE INDEX IF NOT EXISTS idx_challenge_flags_lookup
+    ON challenge_flags(challenge_id, result, id);
+CREATE INDEX IF NOT EXISTS idx_challenge_attachments_challenge_id
+    ON challenge_attachments(challenge_id);
 """
 
 # Seed rows for the config center. These mirror dispatch.example.yaml so a fresh
@@ -242,6 +324,7 @@ def configure(path: Path) -> None:
     _db_path = path
     _db_path.parent.mkdir(parents=True, exist_ok=True)
     with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         # auto_vacuum=INCREMENTAL 必须在库非空之前设置——已有数据的库改它要 VACUUM
         # 全量重建。app.py 的 _prune_events 依赖它让 incremental_vacuum 真正把空闲
         # 页归还 OS；不设的话那条 pragma 是 no-op，DB 文件只涨不缩（旧库若已为
@@ -257,6 +340,25 @@ def configure(path: Path) -> None:
         _ensure_settings_columns(conn)
         _ensure_app_config_columns(conn)
         _ensure_platform_columns(conn)
+        _ensure_technique_columns(conn)
+        _migrate_writeup_versions(conn)
+        conn.execute("""UPDATE challenge_writeup_versions SET status='error',
+            error='服务重启中断了生成，请重新生成。' WHERE status='generating'""")
+
+
+def _migrate_writeup_versions(conn: sqlite3.Connection) -> None:
+    # The legacy table becomes a projection of the latest generated version.
+    # Never re-import that projection as rookie after a submit-only generation.
+    conn.execute("""
+        INSERT INTO challenge_writeup_versions
+            (challenge_id, mode, markdown, model, generated_by, created_at, updated_at)
+        SELECT w.challenge_id, 'rookie', w.markdown, w.model, w.generated_by,
+               w.created_at, w.updated_at
+        FROM challenge_writeups w
+        WHERE NOT EXISTS (
+            SELECT 1 FROM challenge_writeup_versions v WHERE v.challenge_id = w.challenge_id
+        )
+    """)
 
 
 def current_db_path() -> Path:
@@ -289,6 +391,9 @@ def _ensure_platform_columns(conn: sqlite3.Connection) -> None:
         ("platform_url", "TEXT NOT NULL DEFAULT ''"),
         ("platform_token", "TEXT NOT NULL DEFAULT ''"),
         ("platform_auto_submit", "INTEGER NOT NULL DEFAULT 0"),
+        ("platform_auto_sync_minutes", "INTEGER NOT NULL DEFAULT 0"),
+        ("platform_last_sync_at", "TEXT"),
+        ("flag_prefix", "TEXT NOT NULL DEFAULT ''"),
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE competitions ADD COLUMN {name} {ddl}")
@@ -296,6 +401,35 @@ def _ensure_platform_columns(conn: sqlite3.Connection) -> None:
     if "platform_remote_id" not in columns:
         # CTFd 是数字 id，GZCTF 是 GUID 字符串——统一按 TEXT 存。
         conn.execute("ALTER TABLE challenges ADD COLUMN platform_remote_id TEXT")
+    if "priority" not in columns:
+        conn.execute("ALTER TABLE challenges ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+
+
+def _ensure_technique_columns(conn: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(technique_cards)")}
+    if "source_challenge_key" not in columns:
+        conn.execute("ALTER TABLE technique_cards ADD COLUMN source_challenge_key TEXT")
+    conn.execute(
+        """
+        UPDATE technique_cards
+        SET source_challenge_key = source_challenge_id
+        WHERE origin = 'failure'
+          AND source_challenge_key IS NULL
+          AND source_challenge_id IS NOT NULL
+          AND id = (
+              SELECT MIN(existing.id) FROM technique_cards AS existing
+              WHERE existing.origin = 'failure'
+                AND existing.source_challenge_id = technique_cards.source_challenge_id
+          )
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_technique_failure_challenge_key
+        ON technique_cards(source_challenge_key)
+        WHERE origin = 'failure' AND source_challenge_key IS NOT NULL
+        """
+    )
 
 
 def _ensure_project_columns(conn: sqlite3.Connection) -> None:
@@ -310,6 +444,13 @@ def _ensure_project_columns(conn: sqlite3.Connection) -> None:
     # dispatcher 的 /projects、/projects/{id}、export 因此天然带出分类。
     if "category" not in columns:
         conn.execute("ALTER TABLE projects ADD COLUMN category TEXT")
+    if "priority" not in columns:
+        conn.execute("ALTER TABLE projects ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+    if "plan_todo_json" not in columns:
+        conn.execute("ALTER TABLE projects ADD COLUMN plan_todo_json TEXT")
+    intent_columns = {row["name"] for row in conn.execute("PRAGMA table_info(intents)")}
+    if "terminal_reason" not in intent_columns:
+        conn.execute("ALTER TABLE intents ADD COLUMN terminal_reason TEXT")
     # 存量行没有建题事务那条冗余写入（challenges.project_id UNIQUE，子查询至多一行）。
     # 幂等自愈：v0.4 之前的老库即便已带上 category 列（列存在时不走上面的分支），
     # NULL 行也在每次启动时被回填；补齐后此语句空跑，代价一条无匹配查询。
@@ -341,15 +482,13 @@ def _ensure_settings_columns(conn: sqlite3.Connection) -> None:
 @contextmanager
 def get_conn() -> Generator[sqlite3.Connection, None, None]:
     assert _db_path is not None
-    conn = sqlite3.connect(str(_db_path))
+    # timeout=15.0 确保建连首条 PRAGMA 也享有 15s 等锁预算（非默认 5s）；
+    # journal_mode=WAL 已持久化在库头并于 configure() 一次性启用。
+    conn = sqlite3.connect(str(_db_path), timeout=15.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    # uvicorn 线程池 + WP/后台线程并发写：等锁而不是立刻抛 database is locked。
-    # 5000 不够——多容器并发跑题时 task.output 写入密集，events 竞争下 5s 内
-    # 等不到锁就 500，dispatcher 心跳跟着超时误杀正在跑的任务（真实事故：
-    # proj_082 explore i006/i007 被误判 heartbeat lost）。提到 15s。
     conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA synchronous=NORMAL")
     try:
         yield conn
         conn.commit()

@@ -45,15 +45,22 @@ def techniques_section(category: str | None, cards_block: str = "") -> str:
     沉淀的历史技法卡)；静态要点与历史卡任一存在即成段。
     """
     notes = load_techniques(category)
+    evidence = (
+        load_techniques("_evidence")
+        if category in {"web", "pwn", "crypto", "reverse", "misc", "other"}
+        else ""
+    )
     has_notes = bool(notes.strip())
     has_cards = bool(cards_block.strip())
-    if not has_notes and not has_cards:
+    if not has_notes and not has_cards and not evidence.strip():
         return ""
     parts = [
         "\n## Category Techniques\n"
         "Battle-tested notes for this challenge category. Apply them when relevant; "
         "they are hints, not a checklist — think independently.\n"
     ]
+    if evidence.strip():
+        parts.append(f"\n{evidence.strip()}\n")
     if has_notes:
         parts.append(f"\n{notes.strip()}\n")
     if has_cards:
@@ -78,6 +85,32 @@ def kb_section(block: str) -> str:
         "verify applicability against the actual challenge before using.\n"
         + body
     )
+
+
+def oob_section(env: dict[str, str] | None) -> str:
+    """Render an optional OOB/callback infrastructure block from common_env.
+
+    Returns an empty string when no CAIRN_OOB_* variable is configured.
+    """
+    if not env:
+        return ""
+    host = (env.get("CAIRN_OOB_HOST") or "").strip()
+    http_url = (env.get("CAIRN_OOB_HTTP_URL") or "").strip()
+    dns_domain = (env.get("CAIRN_OOB_DNS_DOMAIN") or "").strip()
+    if not (host or http_url or dns_domain):
+        return ""
+    lines = [
+        "\n## OOB / Callback Infrastructure",
+        "The operator has configured externally reachable OOB endpoints for blind SSRF/XXE/RCE/XSS and reverse shells:",
+    ]
+    if host:
+        lines.append(f"- Reachable Host / Reverse Shell IP (`$CAIRN_OOB_HOST`): `{host}`")
+    if http_url:
+        lines.append(f"- HTTP OOB Receiver (`$CAIRN_OOB_HTTP_URL`): `{http_url}`")
+    if dns_domain:
+        lines.append(f"- DNSLog / Wildcard Domain (`$CAIRN_OOB_DNS_DOMAIN`): `{dns_domain}`")
+    lines.append("Prefer these configured endpoints over unverified local container IPs when verifying blind/OOB vulnerabilities.")
+    return "\n".join(lines) + "\n"
 
 
 def format_fact_ids(fact_ids: list[str]) -> str:

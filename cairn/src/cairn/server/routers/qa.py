@@ -44,6 +44,42 @@ def ask_challenge_question(challenge_id: str, body: AskRequest):
         raise HTTPException(502, f"模型调用失败：{exc}")
 
 
+class AdoptHintRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+    creator: str = "operator"
+
+
+@router.post("/challenges/{challenge_id}/ask/adopt-hint", status_code=201)
+def adopt_qa_as_hint(challenge_id: str, body: AdoptHintRequest):
+    """Promote a Q&A answer or operator steering message directly into the project's hints."""
+    from cairn.server.services import next_hint_id, record_event, utcnow
+
+    text = body.content.strip()
+    if not text:
+        raise HTTPException(422, "Hint content must not be blank")
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT project_id FROM challenges WHERE id = ?", (challenge_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Challenge not found")
+        project_id = row["project_id"]
+        hid = next_hint_id(conn, project_id)
+        now = utcnow()
+        conn.execute(
+            "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, ?, ?)",
+            (hid, project_id, f"[协同对话采纳] {text}", body.creator, now),
+        )
+        record_event(
+            conn,
+            "hint.created",
+            project_id=project_id,
+            challenge_id=challenge_id,
+            payload={"hint_id": hid, "creator": body.creator, "source": "qa_adopt"},
+        )
+        return {"id": hid, "project_id": project_id, "created_at": now}
+
+
 @router.post("/challenges/{challenge_id}/ask/stream")
 def ask_challenge_question_stream(challenge_id: str, body: AskRequest):
     """Same as POST /ask but streams the answer token-by-token as SSE events:
@@ -70,7 +106,7 @@ def ask_challenge_question_stream(challenge_id: str, body: AskRequest):
         answer_parts: list[str] = []
         model = ""
         errors: list[str] = []
-        for label, env in writeup_service._llm_candidates():
+        for label, env in writeup_service.llm_candidates():
             try:
                 if env.get("ANTHROPIC_MODEL") and (
                     env.get("ANTHROPIC_BASE_URL") or env.get("ANTHROPIC_LOCAL_BASE_URL")
@@ -81,7 +117,12 @@ def ask_challenge_question_stream(challenge_id: str, body: AskRequest):
                 else:
                     # Non-Anthropic wire (codex chat/completions): single-shot,
                     # surfaced as one delta.
-                    text = writeup_service.call_worker_llm(env, prompt, timeout=qa_service.QA_TIMEOUT)
+                    text = writeup_service.call_worker_llm(
+                        env,
+                        prompt,
+                        timeout=qa_service.QA_TIMEOUT,
+                        system_prompt=qa_service.SYSTEM_PROMPT,
+                    )
                     answer_parts.append(text)
                     yield sse_event({"type": "delta", "text": text})
                 model = label

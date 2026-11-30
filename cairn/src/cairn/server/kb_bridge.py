@@ -21,13 +21,33 @@ import logging
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 LOG = logging.getLogger("cairn.server.kb_bridge")
 
-# KB 根目录：默认本机部署位置，可用 CAIRN_KB_ROOT 覆盖。
-KB_ROOT = Path(os.environ.get("CAIRN_KB_ROOT", r"C:\Users\30357\Desktop\项目\CTF知识库"))
+# KB 根目录解析顺序：CAIRN_KB_ROOT > 本机约定路径 Desktop/项目/CTF知识库（与
+# kb_import_cli.DEFAULT_KB_ROOT 一致）> 用户数据目录 ~/.local/share/cairn/kb。
+# 全部缺失时安全降级为空。
+_KB_ROOT_CANDIDATES = (
+    Path.home() / "Desktop" / "项目" / "CTF知识库",
+    Path.home() / ".local" / "share" / "cairn" / "kb",
+)
+
+
+def _resolve_kb_root() -> Path:
+    env_root = os.environ.get("CAIRN_KB_ROOT", "").strip()
+    if env_root:
+        return Path(env_root)
+    for candidate in _KB_ROOT_CANDIDATES:
+        if candidate.is_dir():
+            return candidate
+    return _KB_ROOT_CANDIDATES[-1]
+
+
+KB_ROOT = _resolve_kb_root()
+_INDEX_ERROR_TTL_SECONDS = 60.0
 
 # 单条命中截断与整块预算：boot/explore prompt 很长，KB 建议必须紧凑。
 SNIPPET_WIDTH = 160
@@ -82,6 +102,7 @@ FILE_CATEGORY_HINT = {
 _lock = threading.Lock()
 _index: list[dict[str, Any]] | None = None
 _index_error: str | None = None
+_index_error_at: float = 0.0
 
 
 def _tokens(text: str) -> set[str]:
@@ -147,9 +168,12 @@ def _build_index() -> list[dict[str, Any]]:
                         continue
                     title, a, b = m.group(1), int(m.group(2)), int(m.group(3))
                     body = "\n".join(lines[a - 1 : b])
+                    dom, _ = detect_domain(title + " " + body[:600])
                     file_blocks.append(
                         {"file": rel, "title": title, "L": f"{a}-{b}", "body": body,
-                         "_toks": _tokens(title + " " + body[:2000])}
+                         "_title_toks": frozenset(_tokens(title)),
+                         "_toks": frozenset(_tokens(title + " " + body[:2000])),
+                         "_domain": dom}
                     )
         else:
             cur: dict[str, Any] | None = None
@@ -164,34 +188,40 @@ def _build_index() -> list[dict[str, Any]]:
             if cur is not None:
                 file_blocks.append(cur)
             for blk in file_blocks:
+                blk["_title_toks"] = frozenset(_tokens(blk["title"]))
                 if not blk["_toks"]:
-                    blk["_toks"] = _tokens(blk["title"] + " " + blk["body"][:2000])
+                    blk["_toks"] = frozenset(_tokens(blk["title"] + " " + blk["body"][:2000]))
+                blk["_domain"] = detect_domain(blk["title"] + " " + blk["body"][:600])[0]
         blocks.extend(file_blocks)
     return blocks
 
 
 def _ensure_index() -> tuple[list[dict[str, Any]] | None, str | None]:
     """懒加载索引，双检锁。返回 (blocks, error)——error 非 None 时 blocks 为空。"""
-    global _index, _index_error
+    global _index, _index_error, _index_error_at
     if _index is not None:
         return _index, None
     with _lock:
         if _index is not None:
             return _index, None
-        if _index_error is not None:
+        if _index_error is not None and (time.monotonic() - _index_error_at) < _INDEX_ERROR_TTL_SECONDS:
             return None, _index_error
+        _index_error = None
         if not KB_ROOT.is_dir():
             _index_error = f"KB root not found: {KB_ROOT}"
+            _index_error_at = time.monotonic()
             LOG.warning("kb_bridge: %s", _index_error)
             return None, _index_error
         try:
             blocks = _build_index()
         except Exception as exc:  # noqa: BLE001 — KB 失败绝不影响主流程
             _index_error = f"KB index build failed: {exc}"
+            _index_error_at = time.monotonic()
             LOG.warning("kb_bridge: %s", _index_error)
             return None, _index_error
         if not blocks:
             _index_error = f"no section blocks built from {KB_ROOT}"
+            _index_error_at = time.monotonic()
             LOG.warning("kb_bridge: %s", _index_error)
             return None, _index_error
         LOG.info("kb_bridge: index ready, %s blocks from %s", len(blocks), KB_ROOT)
@@ -216,14 +246,16 @@ def search_sections(query: str, category: str | None = None, limit: int = MAX_HI
 
     scored: list[dict[str, Any]] = []
     for blk in blocks:
-        title_toks = _tokens(blk["title"])
+        title_toks = blk.get("_title_toks")
+        if title_toks is None:
+            title_toks = _tokens(blk["title"])
         t_hit = len(eff_toks & title_toks)
         b_hit = len(eff_toks & blk["_toks"])
         if not t_hit and not b_hit:
             continue
         score = t_hit * 3.0 + b_hit * 0.6
         if domain and strength >= 2:
-            file_dom, _ = detect_domain(blk["title"] + " " + blk["body"][:600])
+            file_dom = blk.get("_domain")
             if file_dom and file_dom != domain:
                 score *= 0.35
         if category and FILE_CATEGORY_HINT.get(blk["file"]) == category:
@@ -245,10 +277,8 @@ def _render_hit(hit: dict[str, Any]) -> str:
     return f"{head}\n  {snippet}" if snippet else head
 
 
-def build_kb_hint(query: str, category: str | None = None) -> str:
-    """检索结果 → {kb_section} 块。空结果/KB 不可用 → 空串（插槽整段消失）。"""
-    outcome = search_sections(query, category)
-    results = outcome.get("results") or []
+def render_kb_hint(results: list[dict[str, Any]]) -> str:
+    """将已命中的章节结果渲染为 {kb_section} 块，避免重复触发检索。"""
     if not results:
         return ""
     lines = [
@@ -267,15 +297,18 @@ def build_kb_hint(query: str, category: str | None = None) -> str:
     if not rendered:
         return ""
     lines.extend(rendered)
-    # P3 自助检索：worker 容器 network_mode=host 时经 host.docker.internal 直达
-    # server（与 UI/BFF 同源地址约定）。该行是提示不是指令——worker 拿不到网
-    # （隔离网络/纯 agent 项目）时忽略即可，不影响主流程。
     lines.append(
         "需要更多打法/payload/历史WP时，可向操作员提供的知识库检索入口查询："
         "curl \"http://host.docker.internal:8000/kb/search?q=<观察到的信号>\" "
         "或 /kb/payload?vuln=<漏洞类型> 或 /kb/wp?q=<关键词>"
     )
     return "\n".join(lines) + "\n"
+
+
+def build_kb_hint(query: str, category: str | None = None) -> str:
+    """检索结果 → {kb_section} 块。空结果/KB 不可用 → 空串（插槽整段消失）。"""
+    outcome = search_sections(query, category)
+    return render_kb_hint(outcome.get("results") or [])
 
 
 # ===================================================================== P4：预热
@@ -306,10 +339,11 @@ def warmup() -> None:
 def reset_cache() -> None:
     """测试钩子：清全部索引缓存与错误态（章节/WP/traps/payload）。
     注意不清 _dedup 无状态项（无缓存）。"""
-    global _index, _index_error, _wp_index, _traps, _payload_sections
+    global _index, _index_error, _index_error_at, _wp_index, _traps, _payload_sections
     with _lock:
         _index = None
         _index_error = None
+        _index_error_at = 0.0
         _wp_index = None
         _traps = None
         _payload_sections = None
@@ -346,6 +380,47 @@ _traps: list[dict[str, Any]] | None = None
 _payload_sections: list[dict[str, str]] | None = None
 
 
+def get_stats() -> dict[str, Any]:
+    """轻量读取 KB 统计信息（不触发全量 YAML 索引解析）。"""
+    if not KB_ROOT.is_dir():
+        return {
+            "available": False,
+            "section_files": 0,
+            "wp_count": 0,
+            "trap_count": 0,
+        }
+    section_files = sum(1 for rel in SECTION_FILES if (KB_ROOT / rel).is_file())
+    if _wp_index is not None:
+        wp_count = len(_wp_index)
+    else:
+        wp_dir = KB_ROOT / WP_DIR_REL
+        wp_count = (
+            sum(1 for fn in os.listdir(wp_dir) if fn.endswith(".md"))
+            if wp_dir.is_dir()
+            else 0
+        )
+    if _traps is not None:
+        trap_count = len(_traps)
+    else:
+        traps_path = KB_ROOT / TRAPS_JSON_REL
+        trap_count = 0
+        if traps_path.is_file():
+            try:
+                data = json.loads(traps_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(data, list):
+                    trap_count = len(data)
+                elif isinstance(data, dict) and isinstance(data.get("signals"), list):
+                    trap_count = len(data["signals"])
+            except Exception:  # noqa: BLE001
+                trap_count = 0
+    return {
+        "available": (section_files + wp_count + trap_count) > 0,
+        "section_files": section_files,
+        "wp_count": wp_count,
+        "trap_count": trap_count,
+    }
+
+
 def _ensure_wp_index() -> list[dict[str, Any]]:
     """1049 篇 WP 的 frontmatter 索引，懒加载一次（移植自 KB mcp 的 _load_wp_index）。
 
@@ -378,6 +453,16 @@ def _ensure_wp_index() -> list[dict[str, Any]]:
                     continue
                 if not isinstance(fm, dict):
                     continue
+                blob = " ".join(
+                    str(x)
+                    for x in (
+                        fm.get("title"), fm.get("tags"), fm.get("attack_chain"),
+                        fm.get("key_observations"), fm.get("one_liner"),
+                        fm.get("subcategory_guess") or fm.get("subcategory"),
+                        fm.get("summary"),
+                    )
+                    if x
+                )
                 index.append(
                     {
                         "file": fn,
@@ -388,16 +473,7 @@ def _ensure_wp_index() -> list[dict[str, Any]]:
                         "subcategory": str(fm.get("subcategory_guess") or fm.get("subcategory") or ""),
                         "one_liner": str(fm.get("one_liner") or ""),
                         "tags": fm.get("tags") or [],
-                        "_blob": " ".join(
-                            str(x)
-                            for x in (
-                                fm.get("title"), fm.get("tags"), fm.get("attack_chain"),
-                                fm.get("key_observations"), fm.get("one_liner"),
-                                fm.get("subcategory_guess") or fm.get("subcategory"),
-                                fm.get("summary"),
-                            )
-                            if x
-                        ),
+                        "_toks": frozenset(_tokens(blob)),
                     }
                 )
         _wp_index = index
@@ -419,11 +495,18 @@ def _ensure_traps() -> list[dict[str, Any]]:
                 with open(path, encoding="utf-8") as fh:
                     data = json.load(fh)
                 for sig in data.get("signals", []):
+                    cases: list[dict[str, Any]] = []
+                    for case in sig.get("cases") or []:
+                        enriched = dict(case)
+                        enriched["_toks"] = frozenset(
+                            _tokens(f"{case.get('attempt')} {case.get('reason')}")
+                        )
+                        cases.append(enriched)
                     traps.append(
                         {
                             "signal": str(sig.get("signal") or ""),
                             "when_to_doubt": str(sig.get("when_to_doubt") or ""),
-                            "cases": sig.get("cases") or [],
+                            "cases": cases,
                         }
                     )
             except Exception as exc:  # noqa: BLE001
@@ -463,38 +546,49 @@ def _ensure_payload_sections() -> list[dict[str, str]]:
 
 
 def search_wp(query: str, limit: int = 8) -> list[dict[str, Any]]:
-    """按 query 打分搜历史 WP（frontmatter 字段 blob）。"""
+    """按 query 打分搜历史 WP（使用预计算 token 集合）。"""
     q_toks = _tokens(query)
     if not q_toks:
         return []
+    denom = len(q_toks) ** 0.5
     hits: list[dict[str, Any]] = []
     for fm in _ensure_wp_index():
-        score = _score_overlap(q_toks, fm["_blob"])
-        if score > 0:
+        dt = fm.get("_toks")
+        if dt is None:
+            dt = _tokens(fm.get("_blob", ""))
+        if not dt:
+            continue
+        inter = len(q_toks & dt)
+        if inter > 0:
             hits.append(
                 {"kind": "wp", "file": fm["file"], "title": fm["title"], "contest": fm["contest"],
                  "year": fm["year"], "category": fm["category"], "subcategory": fm["subcategory"],
-                 "one_liner": fm["one_liner"], "score": round(score, 2)}
+                 "one_liner": fm["one_liner"], "score": round(inter / denom, 2)}
             )
     hits.sort(key=lambda h: -h["score"])
     return hits[: max(1, min(limit, SEARCH_LIMIT_CAP))]
 
 
 def search_traps(query: str, limit: int = 8) -> list[dict[str, Any]]:
-    """按 query 搜失败尝试（attempt + reason blob）。"""
+    """按 query 搜失败尝试（使用预计算 token 集合）。"""
     q_toks = _tokens(query)
     if not q_toks:
         return []
+    denom = len(q_toks) ** 0.5
     hits: list[dict[str, Any]] = []
     for sig in _ensure_traps():
         for case in sig["cases"]:
-            blob = f"{case.get('attempt')} {case.get('reason')}"
-            score = _score_overlap(q_toks, blob)
-            if score > 0:
+            dt = case.get("_toks")
+            if dt is None:
+                dt = _tokens(f"{case.get('attempt')} {case.get('reason')}")
+            if not dt:
+                continue
+            inter = len(q_toks & dt)
+            if inter > 0:
                 hits.append(
                     {"kind": "trap", "signal": sig["signal"], "when_to_doubt": sig["when_to_doubt"],
                      "attempt": str(case.get("attempt") or ""), "reason": str(case.get("reason") or ""),
-                     "source": str(case.get("source") or ""), "score": round(score, 2)}
+                     "source": str(case.get("source") or ""), "score": round(inter / denom, 2)}
                 )
     hits.sort(key=lambda h: -h["score"])
     return hits[: max(1, min(limit, SEARCH_LIMIT_CAP))]
@@ -605,24 +699,23 @@ def find_similar_card(
     if not q_title and not q_body:
         return None
 
-    own_conn = conn is None
-    if own_conn:
+    if conn is None:
         from cairn.server.db import get_conn
 
-        cm = get_conn()
-        conn = cm.__enter__()
-    try:
+        with get_conn() as local_conn:
+            rows = [
+                (row["id"], row["title"], row["points"], row["origin"])
+                for row in local_conn.execute(
+                    "SELECT id, title, points, origin FROM technique_cards"
+                )
+            ]
+    else:
         rows = [
             (row["id"], row["title"], row["points"], row["origin"])
             for row in conn.execute(
                 "SELECT id, title, points, origin FROM technique_cards"
             )
         ]
-    finally:
-        if own_conn:
-            conn.close()
-            own_conn = False
-            conn = None
 
     card_token_sets: list[tuple[str, set[str], set[str], str]] = []
     df: dict[str, int] = {}

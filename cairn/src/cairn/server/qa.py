@@ -90,7 +90,7 @@ def iter_anthropic_stream(env: dict[str, str], prompt: str, timeout: tuple[float
     import requests
 
     anthropic_base = env.get("ANTHROPIC_LOCAL_BASE_URL") or env.get("ANTHROPIC_BASE_URL")
-    response = requests.post(
+    with requests.post(
         anthropic_base.rstrip("/") + "/v1/messages",
         headers={
             "Authorization": f"Bearer {env.get('ANTHROPIC_AUTH_TOKEN', '')}",
@@ -102,31 +102,31 @@ def iter_anthropic_stream(env: dict[str, str], prompt: str, timeout: tuple[float
             "max_tokens": writeup_service.MAX_TOKENS,
             "stream": True,
             "thinking": {"type": "disabled"},
-            "system": writeup_service.SYSTEM_PROMPT,
+            "system": SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": prompt}],
         },
         timeout=timeout,
         stream=True,
-    )
-    if response.status_code >= 300:
-        raise writeup_service.WriteupError(f"LLM API {response.status_code}: {response.text[:200]}")
-    for raw in response.iter_lines():
-        line = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else str(raw).strip()
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if data == "[DONE]":
-            break
-        try:
-            event = json.loads(data)
-        except ValueError:
-            continue
-        if event.get("type") == "content_block_delta":
-            delta = event.get("delta") or {}
-            if delta.get("type") == "text_delta" and delta.get("text"):
-                yield delta["text"]
-        elif event.get("type") == "error":
-            raise writeup_service.WriteupError(str(event.get("error"))[:200])
+    ) as response:
+        if response.status_code >= 300:
+            raise writeup_service.WriteupError(f"LLM API {response.status_code}: {response.text[:200]}")
+        for raw in response.iter_lines():
+            line = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else str(raw).strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                event = json.loads(data)
+            except ValueError:
+                continue
+            if event.get("type") == "content_block_delta":
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    yield delta["text"]
+            elif event.get("type") == "error":
+                raise writeup_service.WriteupError(str(event.get("error"))[:200])
 
 
 def answer_question(challenge_id: str, question: str) -> dict[str, Any]:
@@ -135,9 +135,11 @@ def answer_question(challenge_id: str, question: str) -> dict[str, Any]:
     answer = ""
     model = ""
     errors: list[str] = []
-    for label, env in writeup_service._llm_candidates():
+    for label, env in writeup_service.llm_candidates():
         try:
-            answer = writeup_service.call_worker_llm(env, prompt, timeout=QA_TIMEOUT)
+            answer = writeup_service.call_worker_llm(
+                env, prompt, timeout=QA_TIMEOUT, system_prompt=SYSTEM_PROMPT
+            )
             model = label
             break
         except writeup_service.WriteupError as exc:

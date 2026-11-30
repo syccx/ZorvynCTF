@@ -4,57 +4,37 @@ import * as React from "react";
 import useSWR from "swr";
 import { toast } from "sonner";
 import {
+  BookPlus,
+  Copy,
   Download,
   FileText,
   Loader2,
+  Pencil,
   RefreshCw,
+  Save,
   Sparkles,
+  X,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
+import { BASE_MD_COMPONENTS, MarkdownView } from "@/components/markdown-view";
 import { cn } from "@/lib/utils";
 import { clockOf } from "@/lib/events";
-import { fetchWriteup, fetchWriteupStatus, generateWriteup } from "@/lib/cairn";
+import {
+  distillChallengeCard,
+  fetchWriteup,
+  fetchWriteupStatus,
+  generateWriteup,
+  updateWriteup,
+  type WriteupMode,
+  type WriteupGenerationMode,
+} from "@/lib/cairn";
 import { useLang } from "@/lib/i18n";
-
-// 与生成端约定好的 Markdown 风格（标题、代码块、GFM 表格）逐一定制样式。
-const MD_COMPONENTS: Components = {
-  h2: (props) => (
-    <h2
-      className="mt-6 border-l-2 border-primary/60 pl-2 font-mono text-sm font-bold text-primary first:mt-0"
-      {...props}
-    />
-  ),
-  h3: (props) => <h3 className="mt-4 font-mono text-[13px] font-semibold text-foreground" {...props} />,
-  p: (props) => <p className="my-2 text-[13px] leading-relaxed text-foreground/85" {...props} />,
-  ul: (props) => <ul className="my-2 list-disc space-y-1 pl-5 text-[13px] text-foreground/85" {...props} />,
-  ol: (props) => <ol className="my-2 list-decimal space-y-1 pl-5 text-[13px] text-foreground/85" {...props} />,
-  strong: (props) => <strong className="font-semibold text-primary" {...props} />,
-  a: (props) => <a className="text-primary underline underline-offset-2" target="_blank" rel="noreferrer" {...props} />,
-  blockquote: (props) => (
-    <blockquote
-      className="my-3 border-l-2 border-border bg-muted/30 px-3 py-2 text-xs italic text-muted-foreground"
-      {...props}
-    />
-  ),
-  pre: (props) => (
-    <pre
-      className="my-3 overflow-auto rounded-lg border border-border/60 bg-background/70 p-3 font-mono text-xs leading-relaxed [&_code]:bg-transparent [&_code]:!text-foreground/90"
-      {...props}
-    />
-  ),
-  code: (props) => <code className="rounded bg-muted/60 px-1 py-0.5 font-mono text-[12px] text-primary" {...props} />,
-  table: (props) => <table className="my-3 w-full border-collapse text-xs" {...props} />,
-  th: (props) => (
-    <th className="border border-border/60 bg-muted/50 px-2 py-1.5 text-left font-mono text-[12px] text-foreground" {...props} />
-  ),
-  td: (props) => <td className="border border-border/60 px-2 py-1.5 align-top text-foreground/85" {...props} />,
-  hr: () => <hr className="my-4 border-border/60" />,
-};
+import { writeupAssetUrl } from "@/lib/writeup-assets";
 
 function formatElapsed(seconds: number): string {
   const m = Math.floor(seconds / 60);
@@ -68,83 +48,171 @@ interface WriteupPanelProps {
 }
 
 export function WriteupPanel({ challengeId, solved }: WriteupPanelProps) {
+  return <WriteupPanelContent key={challengeId} challengeId={challengeId} solved={solved} />;
+}
+
+function WriteupPanelContent({ challengeId, solved }: WriteupPanelProps) {
   const { t } = useLang();
-  const [pending, setPending] = React.useState(false);
+  const [mode, setMode] = React.useState<WriteupMode>("submit");
+  const [generationMode, setGenerationMode] = React.useState<WriteupGenerationMode>("submit");
+  const [requesting, setRequesting] = React.useState(false);
   const [elapsed, setElapsed] = React.useState(0);
-  // flag 确认后后端在后台线程自动起草 WP：还没有内容时每 3s 探一次。
-  const { data: writeup, isLoading, mutate } = useSWR(
-    ["writeup", challengeId],
-    () => fetchWriteup(challengeId),
+  const [editing, setEditing] = React.useState(false);
+  const [editDraft, setEditDraft] = React.useState("");
+  const [savingEdit, setSavingEdit] = React.useState(false);
+  const [distilling, setDistilling] = React.useState(false);
+  const { data: status, mutate: mutateStatus } = useSWR(
+    ["writeup-status", challengeId],
+    () => fetchWriteupStatus(challengeId),
     {
-      refreshInterval: (latest) => (latest || (!solved && !pending) ? 0 : 3000),
+      // 仅在生成中 3s 轮询，空闲时停止空转轮询；页面切换回来时自动 revalidate。
+      refreshInterval: (latest) => (latest?.status === "generating" ? 3000 : 0),
     },
   );
+  const pending = requesting || status?.status === "generating";
+  const { data, error, isLoading, mutate } = useSWR(
+    ["writeup", challengeId],
+    () => fetchWriteup(challengeId, "submit"),
+    { refreshInterval: pending ? 3000 : 0 },
+  );
+  const variants = data?.variants ?? {};
+  const selectedVariant = variants[mode] ?? (data?.mode === mode ? data : undefined);
+  const writeup = selectedVariant?.markdown ? selectedVariant : undefined;
+  const activeModes = status?.generating_modes ?? [];
+  const selectedPending = pending && (activeModes.length === 0 || activeModes.includes(mode));
+  const variantError = status?.variants?.[mode]?.status === "error"
+    ? status.variants[mode]?.error || t("wp.variantFailed", { mode: t(`wp.mode.${mode}`) })
+    : undefined;
+  const previousGenerating = React.useRef(false);
+  const generatingModes = React.useRef<WriteupMode[]>([]);
+  const mounted = React.useRef(true);
 
-  // 页面打开时如果自动生成正在后台进行，直接进入「生成中」状态。
   React.useEffect(() => {
-    if (pending || writeup || !solved) return;
-    let cancelled = false;
-    fetchWriteupStatus(challengeId)
-      .then((status) => {
-        if (!cancelled && status.status === "generating") {
-          setElapsed(0);
-          setPending(true);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [pending, writeup, solved, challengeId]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
-  // 生成期间：秒表 + 每 3s 探一次任务状态，结束即刷新正文并提示。
+  // 两版共用后台任务：切换阅读版本不影响任务轮询；完成后刷新缓存中的各版。
+  React.useEffect(() => {
+    if (!status) return;
+    const generating = status.status === "generating";
+    if (generating) {
+      generatingModes.current = [...new Set([...generatingModes.current, ...status.generating_modes])];
+    }
+    if (previousGenerating.current && !generating) {
+      const completedModes = generatingModes.current;
+      generatingModes.current = [];
+      void mutate().then((fresh) => {
+        if (!mounted.current) return;
+        const failed = completedModes.map((value) => status.variants?.[value]).filter((variant) => variant?.status === "error");
+        if (failed.length) {
+          toast.error(t("wp.genFailed"), { description: failed.map((variant) => variant?.error).filter(Boolean).join("; ") });
+        } else {
+          toast.success(t("wp.done"), {
+            description: fresh?.variants?.[mode]?.generated_by === "fallback" ? t("wp.autoMode") : undefined,
+          });
+        }
+      }).catch(() => {});
+    }
+    previousGenerating.current = generating;
+  }, [status, mutate, mode, t]);
+
   React.useEffect(() => {
     if (!pending) return;
     const tick = setInterval(() => setElapsed((s) => s + 1), 1000);
-    const check = setInterval(async () => {
-      try {
-        const status = await fetchWriteupStatus(challengeId);
-        if (status.status !== "generating") {
-          setPending(false);
-          const fresh = await mutate();
-          toast.success(fresh ? t("wp.done") : t("wp.doneGeneric"), {
-            description:
-              fresh?.generated_by === "llm"
-                ? t("wp.modelBy", { model: fresh.model })
-                : fresh
-                  ? t("wp.autoMode")
-                  : undefined,
-          });
-        }
-      } catch {
-        /* 网络抖动下轮再探 */
-      }
-    }, 3000);
-    return () => {
-      clearInterval(tick);
-      clearInterval(check);
-    };
-  }, [pending, challengeId, mutate]);
+    return () => clearInterval(tick);
+  }, [pending]);
 
-  async function runGenerate() {
+  const markdownComponents: Components = React.useMemo(
+    () => ({
+      ...BASE_MD_COMPONENTS,
+      img: ({ src, alt }) => {
+        const safeSrc = writeupAssetUrl(typeof src === "string" ? src : undefined, challengeId);
+        if (!safeSrc) {
+          return <span className="my-2 inline-block text-xs text-muted-foreground">{t("wp.imageBlocked", { alt: alt || t("wp.imageAlt") })}</span>;
+        }
+        // Screenshot URLs are challenge-scoped local files; preserve their actual
+        // dimensions and bytes rather than sending them to an image optimizer.
+        // eslint-disable-next-line @next/next/no-img-element
+        return <img src={safeSrc} alt={alt || t("wp.imageAlt")} loading="lazy" className="my-3 h-auto max-w-full rounded-md border border-border/60" />;
+      },
+    }),
+    [challengeId, t],
+  );
+
+  async function copyMarkdown() {
+    if (!writeup?.markdown) return;
     try {
-      const result = await generateWriteup(challengeId);
-      setElapsed(0);
-      setPending(true);
-      if (result.already_running) toast.info(t("wp.alreadyRunning"));
-    } catch (err) {
-      toast.error(t("wp.genFailed"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
+      await navigator.clipboard.writeText(writeup.markdown);
+      toast.success(t("wp.copied"));
+    } catch {
+      toast.error(t("ch.toast.actionFailed"));
     }
   }
 
-  if (isLoading) {
-    return (
-      <div className="glass-card rounded-xl p-8 text-center">
-        <Loader2 className="mx-auto size-5 animate-spin text-muted-foreground" />
-      </div>
-    );
+  async function saveEditedWriteup() {
+    const content = editDraft.trim();
+    if (!content) return;
+    setSavingEdit(true);
+    try {
+      await updateWriteup(challengeId, mode, content);
+      toast.success(t("wp.saved"));
+      setEditing(false);
+      await Promise.all([mutate(), mutateStatus()]);
+    } catch (err) {
+      toast.error(t("wp.saveFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleDistillCard() {
+    if (distilling) return;
+    setDistilling(true);
+    try {
+      const res = await distillChallengeCard(challengeId);
+      if (res.created > 0) {
+        toast.success(t("wp.distillDone", { n: res.created }));
+      } else {
+        toast.info(t("wp.distillMerged"));
+      }
+    } catch (err) {
+      toast.error(t("wp.distillFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setDistilling(false);
+    }
+  }
+
+  async function runGenerate() {
+    if (pending) return;
+    setRequesting(true);
+    try {
+      const result = await generateWriteup(challengeId, generationMode);
+      if (!mounted.current) return;
+      if (result.already_running) {
+        await mutateStatus();
+        toast.info(t("wp.alreadyRunning"));
+        return;
+      }
+      setElapsed(0);
+      await mutateStatus({
+        status: "generating",
+        has_writeup: Boolean(data),
+        generating_modes: result.generating_modes ?? (generationMode === "both" ? ["submit", "rookie"] : [generationMode]),
+        variants: status?.variants ?? {},
+      }, { revalidate: false });
+    } catch (err) {
+      if (!mounted.current) return;
+      toast.error(t("wp.genFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (mounted.current) setRequesting(false);
+    }
   }
 
   return (
@@ -167,7 +235,17 @@ export function WriteupPanel({ challengeId, solved }: WriteupPanelProps) {
             </Badge>
           )}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select value={generationMode} onValueChange={(value) => setGenerationMode(value as WriteupGenerationMode)} disabled={pending}>
+            <SelectTrigger size="sm" className="font-mono text-xs" aria-label={t("wp.generationMode")}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {(["submit", "rookie", "both"] as const).map((value) => (
+                <SelectItem key={value} value={value}>{t(`wp.mode.${value}`)}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <Button
             variant="outline"
             size="sm"
@@ -192,43 +270,149 @@ export function WriteupPanel({ challengeId, solved }: WriteupPanelProps) {
               </>
             )}
           </Button>
-          <Button
+          {writeup && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="font-mono text-xs"
+              disabled={distilling || pending}
+              onClick={() => void handleDistillCard()}
+            >
+              {distilling ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <BookPlus className="size-3.5" />
+              )}
+              {t("wp.distill")}
+            </Button>
+          )}
+          {writeup && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="font-mono text-xs"
+              onClick={() => void copyMarkdown()}
+            >
+              <Copy className="size-3.5" />
+              {t("wp.copyMd")}
+            </Button>
+          )}
+          {!editing && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="font-mono text-xs"
+              disabled={pending}
+              onClick={() => {
+                setEditDraft(writeup?.markdown ?? "");
+                setEditing(true);
+              }}
+            >
+              <Pencil className="size-3.5" />
+              {t("wp.edit")}
+            </Button>
+          )}
+          {writeup ? <Button
             size="sm"
             className="border-success/40 bg-success/10 font-mono text-xs text-success hover:bg-success/20"
             variant="outline"
-            disabled={!writeup}
             asChild
           >
-            <a href={`/api/cairn/challenges/${challengeId}/writeup.docx`} download>
+            <a href={`/api/cairn/challenges/${encodeURIComponent(challengeId)}/writeup.docx?mode=${mode}`} download>
               <Download className="size-3.5" />
               {t("wp.download")}
             </a>
-          </Button>
+          </Button> : <Button size="sm" variant="outline" className="font-mono text-xs" disabled>
+            <Download className="size-3.5" />
+            {t("wp.download")}
+          </Button>}
         </div>
       </div>
 
-      {writeup ? (
+      <div className="mt-4 flex flex-wrap items-center gap-2" role="group" aria-label={t("wp.viewMode")}>
+        {(["submit", "rookie"] as const).map((value) => (
+          <Button
+            key={value}
+            variant={mode === value ? "secondary" : "ghost"}
+            size="sm"
+            className="font-mono text-xs"
+            aria-pressed={mode === value}
+            aria-label={t(`wp.mode.${value}`)}
+            onClick={() => {
+              setMode(value);
+              setGenerationMode(value);
+              setEditing(false);
+            }}
+          >
+            {t(`wp.mode.${value}`)}
+            {variants[value]?.markdown && <span className="size-1.5 rounded-full bg-success" title={t("wp.available")} />}
+            {pending && activeModes.includes(value) && <Loader2 className="size-3 animate-spin" />}
+          </Button>
+        ))}
+        <span className="text-xs text-muted-foreground">{t(`wp.modeHint.${mode}`)}</span>
+      </div>
+
+      {variantError && <p role="alert" className="mt-3 text-xs text-destructive">{variantError}</p>}
+
+      {editing ? (
+        <div className="mt-4 space-y-3">
+          <Textarea
+            value={editDraft}
+            onChange={(event) => setEditDraft(event.target.value)}
+            rows={18}
+            className="min-h-[360px] font-mono text-xs leading-relaxed"
+            disabled={savingEdit}
+          />
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={savingEdit}
+              onClick={() => setEditing(false)}
+            >
+              <X className="size-3.5" />
+              {t("c.cancel")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={savingEdit || !editDraft.trim()}
+              onClick={() => void saveEditedWriteup()}
+            >
+              {savingEdit ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+              {t("wp.save")}
+            </Button>
+          </div>
+        </div>
+      ) : isLoading ? <div className="p-8 text-center"><Loader2 className="mx-auto size-5 animate-spin text-muted-foreground" /></div> : error ? (
+        <div className="mt-4 rounded-lg border border-dashed border-border/60 p-6 text-center">
+          <p role="alert" className="text-xs text-destructive">{t("wp.loadFailed")}</p>
+          <Button size="sm" variant="ghost" className="mt-2 text-xs" onClick={() => void mutate()}>{t("wp.retry")}</Button>
+        </div>
+      ) : writeup ? (
         <>
           <p className="mt-1 font-mono text-[11px] text-muted-foreground/60">
             {t("wp.generatedAt", { time: clockOf(writeup.created_at) })}
           </p>
           <div className="mt-4 max-h-[560px] overflow-y-auto rounded-lg border border-border/50 bg-background/40 p-4">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
-              {writeup.markdown}
-            </ReactMarkdown>
+            <MarkdownView content={writeup.markdown} components={markdownComponents} />
           </div>
         </>
       ) : (
         <div className="mt-4 rounded-lg border border-dashed border-border/60 bg-background/30 p-8 text-center">
-          {pending ? (
+          {selectedPending ? (
             <p className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
               <Loader2 className="size-3.5 animate-spin" />
               {t("wp.pendingHint")}
             </p>
           ) : (
-            <p className="text-xs text-muted-foreground">
-              {solved ? t("wp.hintSolved") : t("wp.hintUnsolved")}
-            </p>
+            <div className="space-y-2 text-xs text-muted-foreground">
+              <p>{t("wp.missing", { mode: t(`wp.mode.${mode}`) })}</p>
+              {variants[mode === "submit" ? "rookie" : "submit"]?.markdown ? (
+                <p>{t("wp.otherAvailable", { mode: t(`wp.mode.${mode === "submit" ? "rookie" : "submit"}`) })}</p>
+              ) : <p>{solved ? t("wp.hintSolved") : t("wp.hintUnsolved")}</p>}
+            </div>
           )}
         </div>
       )}

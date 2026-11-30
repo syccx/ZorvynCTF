@@ -29,8 +29,11 @@ _TITLE_MAP = {
     "challenge.flag_recorded": "🚩 Flag 记录",
     "platform.submitted": "📤 平台提交",
     "project.stagnant": "🐌 项目停滞",
+    "project.budget_exceeded": "🛑 预算熔断已暂停",
     "project.completed": "✅ 题目结题",
     "worker.failing": "🔥 Worker 连续失败",
+    "worker.quota_error": "💸 Worker 欠费/鉴权失效",
+    "infra.failing": "🧨 基础设施故障",
 }
 
 # 哪些事件要推送。题目解出/平台提交失败/停滞是用户明确关心的三件事。
@@ -86,6 +89,11 @@ def build_message(kind: str, project_id: str | None, payload: dict) -> tuple[str
         body = f"{name}\n平台提交{'成功' if ok else '失败'}: {payload.get('detail', '')}"
     elif kind == "project.stagnant":
         body = f"{name}\n已 {payload.get('minutes_idle', '?')} 分钟无进展，剩余未认领意图 {payload.get('open_intents', '?')} 个"
+    elif kind == "project.budget_exceeded":
+        body = (
+            f"{name}\n触发预算熔断（{payload.get('reason', '?')}）并已自动暂停\n"
+            f"累计费用: ${payload.get('cost_usd', 0)} / 意图数: {payload.get('intent_count', 0)}"
+        )
     elif kind == "worker.failing":
         outcomes = " → ".join(str(o) for o in payload.get("outcomes", []))
         body = (
@@ -93,6 +101,14 @@ def build_message(kind: str, project_id: str | None, payload: dict) -> tuple[str
             f"连续 {payload.get('streak', '?')} 次任务失败: {outcomes}\n"
             f"项目: {name}\n多半是配置/网关/key 的系统性故障，需要人工介入。"
         )
+    elif kind == "worker.quota_error":
+        body = (
+            f"worker: {payload.get('worker', '?')}\n"
+            f"HTTP {payload.get('status', '?')}（欠费或 key 失效）\n"
+            f"已隔离 {payload.get('isolation_seconds', '?')} 秒，充值/换 key 前不会再派活给它。"
+        )
+    elif kind == "infra.failing":
+        body = str(payload.get("detail", "调度环境异常，需要人工检查。"))[:400]
     else:  # project.completed
         body = f"{name}\n{payload.get('description', '')}"[:500]
     return title, body
@@ -138,7 +154,7 @@ def send(target: NotificationTarget, title: str, body: str) -> bool:
 
 def test_target(target: NotificationTarget) -> dict:
     """Send a test message; used by the /settings UI button."""
-    ok = send(target, "CairnCTF 测试", "这是一条测试通知，收到即配置成功。")
+    ok = send(target, "Zorvyn CTF 测试", "这是一条测试通知，收到即配置成功。")
     return {"ok": ok}
 
 
@@ -169,25 +185,31 @@ def _save_notified_event_id(conn: sqlite3.Connection, event_id: int) -> None:
     )
 
 
-def sweep_and_notify(conn: sqlite3.Connection) -> int:
-    """Send notifications for new notifiable events; returns sent count.
+def sweep_and_notify_detached() -> int:
+    """无长事务版本：短连接读待发事件 → 释放 SQLite 后发 HTTP → 短连接推进游标。"""
+    from cairn.server import db
 
-    在看门狗线程里调用（拿的是普通连接，自行 commit）。游标存 counters 表，
-    保证重启后不重发、不漏发。
+    with db.get_conn() as conn:
+        targets = load_targets(conn)
+        if not targets:
+            return 0
+        cursor = _latest_notified_event_id(conn)
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, kind, project_id, payload FROM events WHERE id > ? AND kind IN "
+                "('%s') ORDER BY id" % "','".join(sorted(NOTIFIED_KINDS)),
+                (cursor,),
+            ).fetchall()
+        ]
+    sent, latest_id = _deliver_rows(targets, rows, cursor)
+    if latest_id > cursor:
+        with db.get_conn() as conn:
+            _save_notified_event_id(conn, latest_id)
+    return sent
 
-    游标语义：只前移到「所有目标都发送成功」的事件为止——某个目标失败即停止，
-    剩余事件（含失败那条）留给下一轮 sweep。绝不跳过失败事件继续推进，
-    否则渠道短暂宕机窗口内的通知会被永久标记已发。
-    """
-    targets = load_targets(conn)
-    if not targets:
-        return 0
-    cursor = _latest_notified_event_id(conn)
-    rows = conn.execute(
-        "SELECT id, kind, project_id, payload FROM events WHERE id > ? AND kind IN "
-        "('%s') ORDER BY id" % "','".join(sorted(NOTIFIED_KINDS)),
-        (cursor,),
-    ).fetchall()
+
+def _deliver_rows(targets: list[NotifyTarget], rows: list, cursor: int) -> tuple[int, int]:
     sent = 0
     latest_id = cursor
     for row in rows:
@@ -215,6 +237,24 @@ def sweep_and_notify(conn: sqlite3.Connection) -> int:
             )
             break
         latest_id = row["id"]
+    return sent, latest_id
+
+
+def sweep_and_notify(conn: sqlite3.Connection) -> int:
+    """Send notifications for new notifiable events; returns sent count.
+
+    保留单连接签名供单测调用；生产看门狗调用 sweep_and_notify_detached() 避免持锁发 HTTP。
+    """
+    targets = load_targets(conn)
+    if not targets:
+        return 0
+    cursor = _latest_notified_event_id(conn)
+    rows = conn.execute(
+        "SELECT id, kind, project_id, payload FROM events WHERE id > ? AND kind IN "
+        "('%s') ORDER BY id" % "','".join(sorted(NOTIFIED_KINDS)),
+        (cursor,),
+    ).fetchall()
+    sent, latest_id = _deliver_rows(targets, rows, cursor)
     if latest_id > cursor:
         _save_notified_event_id(conn, latest_id)
         conn.commit()

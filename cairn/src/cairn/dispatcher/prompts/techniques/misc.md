@@ -1,17 +1,23 @@
 # Misc 技法要点
 
 ## 附件先行
-- 看文件头真实类型（file + hexdump 前 64 字节），扩展名经常撒谎。
-- 图片：exiftool 元数据 → binwalk 嵌入文件 → steghide/zsteg（LSB）→ 长宽高篡改（GIF/PNG 的 IHDR）。
-- 压缩包：伪加密（ZIP 的加密标志位、RAR 的头部标志）→ 爆破（archivehash）→ 已知明文攻击（crc32 碰撞对短内容）。
-- 流量包：协议分层统计（Protocol 列排序），先看 DNS/HTTP 明文，再追 TCP 流，USB 键盘鼠标流量单独处理（hid 数据按 8 字节解析）。
+- 先跑 `ctf-recon /home/kali/attachments` 核对真实文件头、元数据、嵌套结构与协议分层，扩展名经常撒谎。
+- 图片：exiftool 元数据 → binwalk 嵌入文件 → steghide/zsteg（LSB）→ 长宽高篡改（GIF/PNG 的 IHDR，可用 Python `PIL` 检查像素/通道）。
+- 压缩包：伪加密（ZIP 的加密标志位、RAR 的头部标志）→ 爆破 → 已知明文攻击（crc32 碰撞对短内容）。
+- 流量包：用 `tshark -q -z io,phs` 看协议分层，先看 DNS/HTTP 明文，再追 TCP 流（`tshark -q -z follow,tcp,ascii,N`），USB 键盘鼠标流量用 `scapy`/`tshark` 按 HID 8 字节解析。
+
+## 认证流量与加密卷
+- NTP/UDP 123 不能只按时间同步或隐写处理：检查 48 字节标准头后的 key ID 与摘要；68 字节响应是 MS-SNTP/Timeroasting 的候选信号，需要结合报文方向、认证字段和 RID 验证，不能只按长度下结论。
+- 发现账户认证材料后，明确用户名/RID、摘要输入与格式，再选择兼容工具离线验证。候选口令必须在本题的下游资源验证，不能由字典命中直接宣布得到 flag。
+- 随机外观、固定尺寸的二进制可能是 VeraCrypt/TrueCrypt 加密卷，通常没有可识别魔数。核对卷尺寸、口令线索及格式；成功解密后继续检查分区/文件系统（如 FAT），提取实际文件并验证内容。
 
 ## 彩色/非标准条码
 - 彩色条码（JAB Code 等）：颜色统计（PIL）→ 色相聚类（忽略过渡色）→ 瓦片分割 → 符号映射解码；生成/重编码用 zint，解码参考库 github.com/jabcode/jabcode（容器已预装在 /home/kali/tools/jabcode，zbarimg 对彩色条码无效）。
+- APNG/透明图中的结构化数据：保留原始帧与合成前 RGBA，透明像素的 RGB/位平面仍可能带数据，不能只分析渲染图或主色。按块比较通道位、几何对称与通道接线假设，用字节精确匹配和最终 schema 校验淘汰猜测。
 
 ## 编码与脑洞
 - 编码链一层层剥：Base64/32/58/85、Hex、URL、Morse、培根、键盘坐标、与文本语义矛盾时优先怀疑编码而非加密。
-- 音频：SSTV 用 RX-SSTV；频谱图直接看（Audacity）；摩斯电码听节奏。
+- 音频：用 Python（`wave` / FFT 脚本）做频谱与振幅分析、提取摩斯节奏或尾部隐写，不要依赖 GUI 工具。
 - 文档：PDF 的对象流、Office 的宏（olevba）与批注、LSB 于 SVG 的 xml。
 
 ## 常见坑

@@ -4,6 +4,8 @@ import type { Metadata } from "next";
 import localFont from "next/font/local";
 import { Toaster } from "@/components/ui/sonner";
 import { LanguageProvider } from "@/lib/i18n";
+import { AuthGate } from "@/components/auth-gate";
+import { CommandPalette } from "@/components/command-palette";
 import { Sidebar } from "@/components/layout/sidebar";
 import { Topbar } from "@/components/layout/topbar";
 import "./globals.css";
@@ -19,7 +21,7 @@ const geistMono = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "CairnCTF",
+  title: "Zorvyn CTF 操作台",
   description: "AI 多智能体 CTF 攻坚控制台 — fork of oritera/Cairn",
 };
 
@@ -35,11 +37,14 @@ export default function RootLayout({
       >
         <div className="flex min-h-screen">
           <LanguageProvider>
-            <Sidebar />
-            <div className="flex min-w-0 flex-1 flex-col">
-              <Topbar />
-              <main className="min-w-0 flex-1 p-6 lg:p-8">{children}</main>
-            </div>
+            <AuthGate>
+              <CommandPalette />
+              <Sidebar />
+              <div className="flex min-w-0 flex-1 flex-col">
+                <Topbar />
+                <main className="min-w-0 flex-1 p-6 lg:p-8">{children}</main>
+              </div>
+            </AuthGate>
           </LanguageProvider>
         </div>
         <Toaster position="top-center" richColors />

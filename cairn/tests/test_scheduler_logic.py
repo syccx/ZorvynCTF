@@ -153,6 +153,59 @@ def test_new_fact_dispatches_reason_before_unclaimed_explore_intent() -> None:
     assert dispatched == [("reason", "facts:3->4")]
 
 
+def test_unclaimed_explore_intents_dispatch_oldest_first_with_stable_tie_break() -> None:
+    loop = _loop()
+    loop.config = make_config()
+    loop.futures = {}
+    old = make_intent("i_old").model_copy(update={"created_at": "2026-01-01T00:00:01Z", "worker": None})
+    tied_later_id = make_intent("i_z").model_copy(update={"created_at": "2026-01-01T00:00:02Z", "worker": None})
+    tied_first_id = make_intent("i_a").model_copy(update={"created_at": "2026-01-01T00:00:02Z", "worker": None})
+    project = make_project(intents=[tied_later_id, old, tied_first_id])
+    project.project.reason = SimpleNamespace(
+        worker="test-worker", trigger="initial", started_at="2026-01-01T00:00:01Z",
+        last_heartbeat_at="2026-01-01T00:00:01Z",
+    )
+    loop.container_manager = type("Containers", (), {"container_name": lambda _self, project_id: project_id})()
+    loop.client = type(
+        "Client",
+        (),
+        {"get_project": lambda _self, _project_id: project, "export_project": lambda _self, _project_id: "graph"},
+    )()
+    dispatched: list[str] = []
+    loop._dispatch_explore = lambda _project, _graph, intent: dispatched.append(intent.id) or True
+
+    assert loop._try_dispatch_project(_summary("proj_001", "active"))
+
+    assert dispatched == ["i_old"]
+
+
+def test_equal_age_unclaimed_intents_use_intent_id_tie_break() -> None:
+    loop = _loop()
+    loop.config = make_config()
+    loop.futures = {}
+    same_time = "2026-01-01T00:00:02Z"
+    project = make_project(intents=[
+        make_intent("i_z").model_copy(update={"created_at": same_time, "worker": None}),
+        make_intent("i_a").model_copy(update={"created_at": same_time, "worker": None}),
+    ])
+    project.project.reason = SimpleNamespace(
+        worker="test-worker", trigger="initial", started_at="2026-01-01T00:00:01Z",
+        last_heartbeat_at="2026-01-01T00:00:01Z",
+    )
+    loop.container_manager = type("Containers", (), {"container_name": lambda _self, project_id: project_id})()
+    loop.client = type(
+        "Client",
+        (),
+        {"get_project": lambda _self, _project_id: project, "export_project": lambda _self, _project_id: "graph"},
+    )()
+    dispatched: list[str] = []
+    loop._dispatch_explore = lambda _project, _graph, intent: dispatched.append(intent.id) or True
+
+    assert loop._try_dispatch_project(_summary("proj_001", "active"))
+
+    assert dispatched == ["i_a"]
+
+
 def test_initial_enabled_project_without_bootstrap_worker_dispatches_reason() -> None:
     loop = _loop()
     config = make_config()
@@ -297,6 +350,24 @@ def test_select_worker_reports_busy_unhealthy_rejected_and_unsupported_workers(m
     assert selection.blocked_unhealthy == ["unhealthy(10.0s)"]
     assert selection.blocked_rejected == ["rejected(20.0s)"]
     assert selection.blocked_task_type == ["unsupported"]
+
+
+def test_unhealthy_alert_counts_only_workers_eligible_for_task(monkeypatch) -> None:
+    loop = _loop()
+    config = make_config()
+    reason_worker = config.workers[0].model_copy(update={"name": "reason-only", "task_types": ["reason"]})
+    explore_worker = config.workers[0].model_copy(update={"name": "explore-only", "task_types": ["explore"]})
+    loop.config = config.model_copy(update={"workers": [reason_worker, explore_worker]})
+    loop.futures = {}
+    loop.worker_unhealthy_until = {"reason-only": 110.0}
+    monkeypatch.setattr("cairn.dispatcher.scheduler.loop.time.time", lambda: 100.0)
+    alerts: list[str] = []
+    loop._report_infra_alert = alerts.append
+
+    selection = loop._select_worker("proj_001", "reason")
+
+    assert selection.worker is None
+    assert len(alerts) == 1
 
 
 def test_disabled_worker_healthcheck_skips_automatic_startup_but_force_runs_diagnostic() -> None:
@@ -531,3 +602,199 @@ def test_unhealthy_isolation_shorter_for_sole_worker() -> None:
     loop2._reap_futures()
     until2 = loop2.worker_unhealthy_until["志心"]
     assert until2 - _time.time() > loop_mod.UNHEALTHY_RETRY_AFTER_SECONDS - 30
+
+
+def test_quota_error_outcome_gets_long_isolation() -> None:
+    """unhealthy:402（欠费）→ 30 分钟长隔离；事件里状态码后缀被剥掉。
+
+    真实事故（2026-11-18）：deepseek 欠费，60s 短隔离每分钟重烧一轮
+    healthcheck+失败循环半小时。402/401/403 不是抖动，隔离到人工处理。
+    """
+    import time as _time
+
+    from cairn.dispatcher.scheduler import loop as loop_mod
+
+    task = RunningTask("proj_001", "reason", "deepseek", TaskCancellation())
+
+    loop = _loop()
+    loop._failure_streaks = {}
+    loop.futures = {}
+    loop.config = SimpleNamespace(
+        workers=[SimpleNamespace(name="deepseek"), SimpleNamespace(name="magpie")]
+    )
+    reported: list[tuple[str, str | None, dict]] = []
+    loop.server_url = "http://x"
+    loop.client = SimpleNamespace(
+        post_event=lambda kind, payload, project_id=None: reported.append((kind, project_id, payload))
+        or SimpleNamespace(ok=True)
+    )
+
+    fut = Future()
+    fut.set_result("unhealthy:402")
+    loop.futures = {fut: task}
+    loop._reap_futures()
+
+    # 多 worker 也长隔离（欠费与限流性质不同，唯一 worker 的短隔离豁免不适用）
+    until = loop.worker_unhealthy_until["deepseek"]
+    assert until - _time.time() > loop_mod.QUOTA_ERROR_ISOLATION_SECONDS - 60
+    # task.finished 事件里的 outcome 归一化（无 :402 后缀），下游连击检测不被骗
+    finished = [p for k, _, p in reported if k == "task.finished"]
+    assert finished and finished[0]["outcome"] == "unhealthy"
+    # 告警事件 worker.quota_error 带 status
+    quota = [p for k, _, p in reported if k == "worker.quota_error"]
+    assert quota and quota[0]["status"] == "402"
+
+
+def test_quota_error_sole_worker_gets_reduced_isolation() -> None:
+    """唯一启用 worker 欠费 → 隔离降到 10 分钟（保底自动重试机会）。"""
+    import time as _time
+
+    from cairn.dispatcher.scheduler import loop as loop_mod
+
+    task = RunningTask("proj_001", "explore", "magpie", TaskCancellation())
+
+    loop = _loop()
+    loop._failure_streaks = {}
+    loop.futures = {}
+    loop.config = SimpleNamespace(workers=[SimpleNamespace(name="magpie")])
+    loop.server_url = None  # 不上报事件
+    fut = Future()
+    fut.set_result("unhealthy:402")
+    loop.futures = {fut: task}
+    loop._reap_futures()
+
+    until = loop.worker_unhealthy_until["magpie"]
+    expected = loop_mod.QUOTA_ERROR_ISOLATION_SECONDS // 3
+    assert until - _time.time() <= expected
+    assert until - _time.time() > expected - 60
+
+
+def test_concurrent_quota_failures_report_once_per_worker_isolation() -> None:
+    import time as _time
+
+    loop = _loop()
+    loop._failure_streaks = {}
+    loop.futures = {}
+    loop.config = SimpleNamespace(workers=[SimpleNamespace(name="magpie")])
+    loop.server_url = "http://x"
+    reported: list[tuple[str, dict]] = []
+    loop.client = SimpleNamespace(
+        post_event=lambda kind, payload, project_id=None: reported.append((kind, payload))
+        or SimpleNamespace(ok=True)
+    )
+    task1 = RunningTask("proj_001", "explore", "magpie", TaskCancellation())
+    task2 = RunningTask("proj_002", "reason", "magpie", TaskCancellation())
+    first, second = Future(), Future()
+    first.set_result("unhealthy:402")
+    second.set_result("unhealthy:402")
+    loop.futures = {first: task1, second: task2}
+
+    loop._reap_futures()
+
+    quota_events = [payload for kind, payload in reported if kind == "worker.quota_error"]
+    assert len(quota_events) == 1
+    assert loop.worker_unhealthy_until["magpie"] > _time.time()
+
+
+def test_quota_event_is_not_suppressed_by_prior_transient_isolation() -> None:
+    loop = _loop()
+    loop._failure_streaks = {}
+    loop.config = SimpleNamespace(workers=[SimpleNamespace(name="magpie")])
+    loop.server_url = "http://x"
+    reported: list[tuple[str, dict]] = []
+    loop.client = SimpleNamespace(
+        post_event=lambda kind, payload, project_id=None: reported.append((kind, payload))
+        or SimpleNamespace(ok=True)
+    )
+    transient = RunningTask("proj_001", "explore", "magpie", TaskCancellation())
+    quota = RunningTask("proj_002", "reason", "magpie", TaskCancellation())
+    transient_future, quota_future = Future(), Future()
+    transient_future.set_result("unhealthy")
+    quota_future.set_result("unhealthy:402")
+    loop.futures = {transient_future: transient, quota_future: quota}
+
+    loop._reap_futures()
+
+    quota_events = [payload for kind, payload in reported if kind == "worker.quota_error"]
+    assert len(quota_events) == 1
+    assert quota_events[0]["status"] == "402"
+
+
+def test_failed_quota_event_delivery_retries_after_short_window(monkeypatch) -> None:
+    import time as _time
+
+    from cairn.dispatcher.scheduler import loop as loop_mod
+
+    now = [1_000.0]
+    monkeypatch.setattr(loop_mod.time, "time", lambda: now[0])
+    loop = _loop()
+    loop._failure_streaks = {}
+    loop.config = SimpleNamespace(workers=[SimpleNamespace(name="magpie")])
+    loop.server_url = "http://x"
+    quota_responses = iter((False, True))
+    reported: list[tuple[str, dict]] = []
+
+    def post_event(kind, payload, project_id=None):
+        reported.append((kind, payload))
+        ok = next(quota_responses) if kind == "worker.quota_error" else True
+        return SimpleNamespace(ok=ok, status_code=503 if not ok else 200)
+
+    loop.client = SimpleNamespace(post_event=post_event)
+    task = RunningTask("proj_001", "explore", "magpie", TaskCancellation())
+    first = Future()
+    first.set_result("unhealthy:402")
+    loop.futures = {first: task}
+    loop._reap_futures()
+    assert loop.worker_quota_error_until["magpie"] == now[0] + loop_mod.INFRA_ALERT_RETRY_SECONDS
+
+    now[0] += loop_mod.INFRA_ALERT_RETRY_SECONDS + 1
+    second = Future()
+    second.set_result("unhealthy:402")
+    loop.futures = {second: task}
+    loop._reap_futures()
+    quota_events = [payload for kind, payload in reported if kind == "worker.quota_error"]
+    assert len(quota_events) == 2
+    assert loop.worker_quota_error_until["magpie"] >= now[0] + loop_mod.INFRA_ALERT_MIN_INTERVAL_SECONDS
+
+
+def test_infra_alert_throttled_to_min_interval() -> None:
+    """infra.failing 每 10 分钟最多上报一次（daemon 掉线事故刷屏 24h 的教训）。"""
+    from cairn.dispatcher.scheduler import loop as loop_mod
+
+    loop = _loop()
+    loop.server_url = "http://x"
+    reported: list[tuple[str, dict]] = []
+    loop.client = SimpleNamespace(
+        post_event=lambda kind, payload, project_id=None: reported.append((kind, payload))
+        or SimpleNamespace(ok=True)
+    )
+
+    loop._report_infra_alert("first alert")
+    loop._report_infra_alert("second alert same window")
+    kinds = [k for k, _ in reported]
+    assert kinds == ["infra.failing"]  # 第二条被节流吞掉
+
+    # 时间拨过最小间隔 → 放行
+    loop._last_infra_alert_at -= loop_mod.INFRA_ALERT_MIN_INTERVAL_SECONDS + 1
+    loop._last_infra_alert_attempt_at -= loop_mod.INFRA_ALERT_RETRY_SECONDS + 1
+    loop._report_infra_alert("third alert after window")
+    assert [k for k, _ in reported] == ["infra.failing", "infra.failing"]
+
+
+def test_infra_alert_retries_after_delivery_failure(monkeypatch) -> None:
+    loop = _loop()
+    loop.server_url = "http://x"
+    responses = iter([SimpleNamespace(ok=False), SimpleNamespace(ok=True)])
+    reported: list[str] = []
+    loop.client = SimpleNamespace(
+        post_event=lambda kind, payload, project_id=None: reported.append(kind) or next(responses)
+    )
+    times = iter([1000.0, 1031.0])
+    monkeypatch.setattr("cairn.dispatcher.scheduler.loop.time.time", lambda: next(times))
+
+    loop._report_infra_alert("first delivery fails")
+    assert getattr(loop, "_last_infra_alert_at", 0.0) == 0.0
+    loop._report_infra_alert("retry succeeds")
+
+    assert reported == ["infra.failing", "infra.failing"]
+    assert loop._last_infra_alert_at == 1031.0

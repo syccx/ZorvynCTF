@@ -151,7 +151,7 @@ function NodeHandles() {
   );
 }
 
-function FactNode({ data, selected }: NodeProps<FactFlowNode>) {
+const FactNode = React.memo(function FactNode({ data, selected }: NodeProps<FactFlowNode>) {
   const { t } = useLang();
   const kind = factKind(data.id);
   const visual = FACT_VISUALS[kind];
@@ -185,9 +185,9 @@ function FactNode({ data, selected }: NodeProps<FactFlowNode>) {
       </p>
     </div>
   );
-}
+});
 
-function IntentNode({ data, selected }: NodeProps<IntentFlowNode>) {
+const IntentNode = React.memo(function IntentNode({ data, selected }: NodeProps<IntentFlowNode>) {
   const { t } = useLang();
   const visual = INTENT_VISUALS[data.state];
   const Icon = visual.icon;
@@ -217,9 +217,33 @@ function IntentNode({ data, selected }: NodeProps<IntentFlowNode>) {
       </span>
     </div>
   );
-}
+});
 
 const nodeTypes = { fact: FactNode, intent: IntentNode };
+const FIT_VIEW_OPTIONS = { padding: 0.22, maxZoom: 1.05 } as const;
+const DEFAULT_EDGE_OPTIONS = { type: "smoothstep" } as const;
+const PRO_OPTIONS = { hideAttribution: false } as const;
+const MINIMAP_STYLE = {
+  border: "1px solid var(--color-border)",
+  borderRadius: 10,
+  background: "var(--color-background)",
+} as const;
+
+function minimapNodeColor(node: FlowNode): string {
+  if (node.type === "intent") return "var(--color-muted)";
+  const kind = factKind(node.id);
+  if (kind === "goal") return "var(--color-success)";
+  if (kind === "origin") return "var(--color-primary)";
+  return "var(--color-muted-foreground)";
+}
+
+function graphSignature(facts: Fact[], intents: CairnIntent[], filter: GraphFilter): string {
+  const f = facts.map((x) => `${x.id}:${x.description.length}:${x.description.slice(0, 24)}`).join("|");
+  const i = intents
+    .map((x) => `${x.id}:${x.from.join(",")}:${x.to ?? ""}:${x.worker ?? ""}:${x.concluded_at ?? ""}`)
+    .join("|");
+  return `${filter}#${f}#${i}`;
+}
 
 type GraphFilter = "all" | "active" | "concluded";
 
@@ -257,14 +281,38 @@ interface AttackGraphProps {
   onNodeClick: (entity: SelectedEntity) => void;
 }
 
-export function AttackGraph({ facts, intents, onNodeClick }: AttackGraphProps) {
+export const AttackGraph = React.memo(function AttackGraph({
+  facts,
+  intents,
+  onNodeClick,
+}: AttackGraphProps) {
   const { t } = useLang();
   const [filter, setFilter] = React.useState<GraphFilter>("all");
   // 小地图默认关闭：它压在节点上方挡视野，看大图时从右上角按钮唤出。
   const [minimapOpen, setMinimapOpen] = React.useState(false);
-  const scoped = React.useMemo(() => filterGraph(facts, intents, filter), [facts, intents, filter]);
-  const { nodes, edges } = React.useMemo(() => {
-    const { facts: keptFacts, intents: keptIntents } = scoped;
+
+  // 按结构签名缓存 dagre.layout，避免 5s/30s 轮询返回新引用却无结构变化时重复布局。
+  const sig = graphSignature(facts, intents, filter);
+  const layoutCacheRef = React.useRef<{
+    sig: string;
+    nodes: FlowNode[];
+    edges: Edge[];
+    idle: boolean;
+  } | null>(null);
+  const factsRef = React.useRef(facts);
+  const intentsRef = React.useRef(intents);
+  factsRef.current = facts;
+  intentsRef.current = intents;
+
+  const { nodes, edges, idle } = React.useMemo(() => {
+    if (layoutCacheRef.current?.sig === sig) {
+      return layoutCacheRef.current;
+    }
+    const { facts: keptFacts, intents: keptIntents } = filterGraph(
+      factsRef.current,
+      intentsRef.current,
+      filter,
+    );
     const nextNodes: FlowNode[] = [
       ...keptFacts.map((fact) => ({
         id: fact.id,
@@ -336,23 +384,28 @@ export function AttackGraph({ facts, intents, onNodeClick }: AttackGraphProps) {
         });
       }
     }
-    return { nodes: layoutGraph(nextNodes, nextEdges), edges: nextEdges };
-  }, [scoped]);
+    const computed = {
+      sig,
+      nodes: layoutGraph(nextNodes, nextEdges),
+      edges: nextEdges,
+      idle: keptIntents.length === 0,
+    };
+    layoutCacheRef.current = computed;
+    return computed;
+  }, [sig, filter]);
 
   const handleNodeClick: NodeMouseHandler = React.useCallback(
     (_, node) => {
       if (node.type === "fact") {
-        const fact = facts.find((f) => f.id === node.id);
+        const fact = factsRef.current.find((f) => f.id === node.id);
         if (fact) onNodeClick({ kind: "fact", data: fact });
       } else {
-        const intent = intents.find((i) => i.id === node.id);
+        const intent = intentsRef.current.find((i) => i.id === node.id);
         if (intent) onNodeClick({ kind: "intent", data: intent });
       }
     },
-    [facts, intents, onNodeClick],
+    [onNodeClick],
   );
-
-  const idle = scoped.intents.length === 0;
 
   return (
     <div className="relative h-[560px] w-full overflow-hidden rounded-xl border border-border/60 bg-background/30">
@@ -364,11 +417,11 @@ export function AttackGraph({ facts, intents, onNodeClick }: AttackGraphProps) {
         onNodeClick={handleNodeClick}
         colorMode="dark"
         fitView
-        fitViewOptions={{ padding: 0.22, maxZoom: 1.05 }}
+        fitViewOptions={FIT_VIEW_OPTIONS}
         minZoom={0.15}
         nodesDraggable={false}
-        defaultEdgeOptions={{ type: "smoothstep" }}
-        proOptions={{ hideAttribution: false }}
+        defaultEdgeOptions={DEFAULT_EDGE_OPTIONS}
+        proOptions={PRO_OPTIONS}
         className="[&_.react-flow__edge-path]:transition-[stroke] [&_.react-flow__handle]:!opacity-100"
       >
         <Background variant={BackgroundVariant.Dots} gap={26} size={1.4} color="var(--color-border)" />
@@ -379,17 +432,9 @@ export function AttackGraph({ facts, intents, onNodeClick }: AttackGraphProps) {
             pannable
             zoomable
             maskColor="oklch(0.165 0.012 250 / 0.55)"
-            nodeColor={(node) =>
-              node.type === "intent"
-                ? "var(--color-muted)"
-                  : factKind(node.id) === "goal"
-                    ? "var(--color-success)"
-                    : factKind(node.id) === "origin"
-                      ? "var(--color-primary)"
-                      : "var(--color-muted-foreground)"
-            }
+            nodeColor={minimapNodeColor}
             nodeStrokeWidth={2}
-            style={{ border: "1px solid var(--color-border)", borderRadius: 10, background: "var(--color-background)" }}
+            style={MINIMAP_STYLE}
           />
         )}
         <Panel position="top-left" className="!m-2">
@@ -446,7 +491,7 @@ export function AttackGraph({ facts, intents, onNodeClick }: AttackGraphProps) {
       </ReactFlow>
     </div>
   );
-}
+});
 
 function LegendChip({
   className,

@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Search historical worker execution traces for the current CTF project.
+
+Usage:
+    ctf-trace-search <keyword> [limit]
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or not sys.argv[1].strip():
+        print("Usage: ctf-trace-search <keyword> [limit]", file=sys.stderr)
+        return 2
+    query = sys.argv[1].strip()
+    limit = sys.argv[2] if len(sys.argv) > 2 else "10"
+    server = os.environ.get("CAIRN_SERVER_URL", "").rstrip("/")
+    project_id = os.environ.get("CAIRN_PROJECT_ID", "").strip()
+    intent_id = os.environ.get("CAIRN_INTENT_ID", "").strip()
+    if not server or not project_id:
+        print("CAIRN_SERVER_URL or CAIRN_PROJECT_ID not set in environment.", file=sys.stderr)
+        return 1
+
+    params = {"q": query, "limit": limit}
+    if intent_id:
+        params["exclude_intent"] = intent_id
+    url = f"{server}/projects/{project_id}/traces/search?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url)
+    token = os.environ.get("CAIRN_ACCESS_TOKEN", "").strip()
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Trace search failed: {exc}", file=sys.stderr)
+        return 1
+
+    hits = data.get("hits") or []
+    if not hits:
+        print(f"No matching traces for {query!r}.")
+        return 0
+    for h in hits:
+        print(f"[{h.get('created_at', '')}] intent={h.get('intent_id') or '-'} worker={h.get('worker') or '-'}")
+        print(f"  {h.get('snippet', '')}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

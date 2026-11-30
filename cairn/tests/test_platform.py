@@ -73,6 +73,8 @@ def test_platform_config_crud_with_mask_and_sentinel(client: TestClient) -> None
         "base_url": "",
         "token_masked": "",
         "auto_submit": False,
+        "auto_sync_minutes": 0,
+        "last_sync_at": None,
     }
 
     view = _bind(
@@ -113,6 +115,8 @@ def test_platform_config_crud_with_mask_and_sentinel(client: TestClient) -> None
         "base_url": "",
         "token_masked": "",
         "auto_submit": False,
+        "auto_sync_minutes": 0,
+        "last_sync_at": None,
     }
 
     # 非 none 时 base_url 必须是 http(s)。

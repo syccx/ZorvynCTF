@@ -46,6 +46,7 @@ export function PlatformDialog({ competitionId, open, onOpenChange }: PlatformDi
   const [baseUrl, setBaseUrl] = React.useState("");
   const [token, setToken] = React.useState("");
   const [autoSubmit, setAutoSubmit] = React.useState(false);
+  const [autoSyncMinutes, setAutoSyncMinutes] = React.useState("0");
   const [loading, setLoading] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
@@ -62,6 +63,7 @@ export function PlatformDialog({ competitionId, open, onOpenChange }: PlatformDi
         setPlatform(view.platform);
         setBaseUrl(view.base_url);
         setAutoSubmit(view.auto_submit);
+        setAutoSyncMinutes(String(view.auto_sync_minutes ?? 0));
       })
       .catch((error) => {
         toast.error(t("ch.toast.actionFailed"), {
@@ -85,6 +87,7 @@ export function PlatformDialog({ competitionId, open, onOpenChange }: PlatformDi
         base_url: baseUrl.trim(),
         token: token.trim() || (platform === "none" ? "" : null),
         auto_submit: autoSubmit,
+        auto_sync_minutes: platform === "none" ? 0 : Number(autoSyncMinutes) || 0,
       });
       setConfig(view);
       setToken("");
@@ -186,6 +189,24 @@ export function PlatformDialog({ competitionId, open, onOpenChange }: PlatformDi
                     <span className="text-xs">{t("ch.platform.autoSubmit")}</span>
                     <Switch checked={autoSubmit} onCheckedChange={setAutoSubmit} />
                   </label>
+                  <div className="space-y-1.5">
+                    <Label>{t("ch.platform.autoSync")}</Label>
+                    <Select value={autoSyncMinutes} onValueChange={setAutoSyncMinutes}>
+                      <SelectTrigger className="font-mono text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="0">{t("ch.platform.autoSync.off")}</SelectItem>
+                        <SelectItem value="5">{t("ch.platform.autoSync.every", { n: 5 })}</SelectItem>
+                        <SelectItem value="15">{t("ch.platform.autoSync.every", { n: 15 })}</SelectItem>
+                        <SelectItem value="30">{t("ch.platform.autoSync.every", { n: 30 })}</SelectItem>
+                        <SelectItem value="60">{t("ch.platform.autoSync.every", { n: 60 })}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <p className="text-[11px] text-muted-foreground/75">
+                      {t("ch.platform.autoSync.hint")}
+                    </p>
+                  </div>
                 </>
               )}
             </div>

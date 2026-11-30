@@ -2,18 +2,20 @@
 
 ARG NODE_IMAGE=node:22-alpine
 
-# ---------- deps: 安装依赖 ----------
-FROM ${NODE_IMAGE} AS deps
+# ---------- base: 共享 pnpm 安装层 ----------
+FROM ${NODE_IMAGE} AS base
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 WORKDIR /web
-RUN npm install -g pnpm@10 --registry=https://registry.npmmirror.com
+RUN npm install -g pnpm@10 --registry=${NPM_REGISTRY} && npm cache clean --force
+
+# ---------- deps: 安装依赖 ----------
+FROM base AS deps
+ARG NPM_REGISTRY=https://registry.npmmirror.com
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile --registry=${NPM_REGISTRY}
 
 # ---------- builder: 构建 standalone 产物 ----------
-FROM ${NODE_IMAGE} AS builder
-WORKDIR /web
-RUN npm install -g pnpm@10 --registry=https://registry.npmmirror.com
+FROM base AS builder
 COPY --from=deps /web/node_modules ./node_modules
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1

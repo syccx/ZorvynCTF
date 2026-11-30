@@ -5,19 +5,36 @@ import useSWR from "swr";
 import { Cpu, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { fetchConfig, type WorkerConfigOut } from "@/lib/cairn";
+import {
+  fetchConfig,
+  fetchWorkersRuntime,
+  type WorkerConfigOut,
+  type WorkerRuntimeStatus,
+} from "@/lib/cairn";
 import { WorkerCard } from "@/components/workers/worker-card";
 import { WorkerForm } from "@/components/workers/worker-form";
 import { useLang } from "@/lib/i18n";
 
 export default function WorkersPage() {
   const { data: config, mutate, error, isLoading } = useSWR("config", fetchConfig);
+  const { data: runtimeList, mutate: mutateRuntime } = useSWR(
+    "workers-runtime",
+    fetchWorkersRuntime,
+    { refreshInterval: 5000 },
+  );
   const [formOpen, setFormOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<WorkerConfigOut | null>(null);
   const { t } = useLang();
 
   const workers = config?.workers ?? [];
   const intervalSeconds = config?.runtime.interval ?? 3;
+  const runtimeById = React.useMemo(() => {
+    const map = new Map<string, WorkerRuntimeStatus>();
+    for (const item of runtimeList ?? []) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [runtimeList]);
 
   function openCreate() {
     setEditing(null);
@@ -78,7 +95,11 @@ export default function WorkersPage() {
               <WorkerCard
                 key={worker.id}
                 worker={worker}
-                onChanged={() => mutate()}
+                runtime={runtimeById.get(worker.id)}
+                onChanged={() => {
+                  void mutate();
+                  void mutateRuntime();
+                }}
                 onEdit={() => openEdit(worker)}
               />
             ))}

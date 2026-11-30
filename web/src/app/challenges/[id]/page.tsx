@@ -1,50 +1,47 @@
 "use client";
 
 import * as React from "react";
-import { createPortal } from "react-dom";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
 import { toast } from "sonner";
 import {
+  AlertTriangle,
   ArrowLeft,
-  Bell,
   Check,
   Container,
   Copy,
-  CornerDownLeft,
   Download,
-  Flag,
-  History,
+  Globe,
   Loader2,
   MessageSquarePlus,
   Pause,
+  Pencil,
+  Pin,
+  PinOff,
   Play,
   RotateCcw,
-  ScanSearch,
-  Send,
   Terminal,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import {
-  Drawer,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { LiveProcessSheet } from "@/components/live-process";
+import { ConfirmDialog } from "@/components/confirm-dialog";
+import { useDispatcherStatus } from "@/components/dispatcher-status";
 import { WriteupPanel } from "@/components/challenges/writeup-panel";
 import { QaPanel } from "@/components/challenges/qa-panel";
 import { AttachmentsCard } from "@/components/challenges/attachments-card";
+import { WorkspaceCard } from "@/components/challenges/workspace-card";
+import { FlagSubmitCard } from "@/components/challenges/flag-submit-card";
+import { NodeDetailDrawer } from "@/components/challenges/node-detail-drawer";
 import {
   Select,
   SelectContent,
@@ -56,7 +53,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import {
-  createChallengeFlag,
   createHint,
   deleteChallenge,
   fetchChallenge,
@@ -67,20 +63,18 @@ import {
   fetchProject,
   fetchProjectExport,
   fetchUsageStats,
+  fetchWorkersRuntime,
   requestContainerCleanup,
   restartChallenge,
-  submitFlagToPlatform,
   updateChallenge,
   updateChallengeStatus,
   type ChallengeCategory,
-  type FlagResult,
 } from "@/lib/cairn";
 import { ALL_CATEGORIES, CATEGORY_META, STATUS_META } from "@/lib/categories";
 import { clockOf, eventDot, eventLabelKey, eventSummary } from "@/lib/events";
 import { useLang } from "@/lib/i18n";
 import { useEventStream } from "@/lib/use-event-stream";
 import type { SelectedEntity } from "@/components/challenges/attack-graph";
-import { IntentProcessTrail } from "@/components/challenges/intent-process-trail";
 
 // react-flow + dagre 只有攻击图 tab 需要，懒加载削减详情页首屏体积。
 const AttackGraph = dynamic(
@@ -92,7 +86,7 @@ const AttackGraph = dynamic(
   },
 );
 
-const TAB_VALUES = ["graph", "timeline", "activity", "hints", "qa", "writeup", "detail"] as const;
+const TAB_VALUES = ["graph", "timeline", "activity", "hints", "qa", "writeup", "files", "detail"] as const;
 
 export default function ChallengeDetailPage() {
   const params = useParams<{ id: string }>();
@@ -105,10 +99,14 @@ export default function ChallengeDetailPage() {
     ? (tabParam as (typeof TAB_VALUES)[number])
     : "graph";
 
+  const [streamLive, setStreamLive] = React.useState(false);
+  const [deleteOpen, setDeleteOpen] = React.useState(false);
+  const pollMs = streamLive ? 30_000 : 5000;
+
   const { data: challenge, error, isLoading, mutate: mutateChallenge } = useSWR(
     challengeId ? ["challenge", challengeId] : null,
     () => fetchChallenge(challengeId),
-    { refreshInterval: 5000 },
+    { refreshInterval: pollMs },
   );
   const projectId = challenge?.project_id ?? null;
 
@@ -119,7 +117,7 @@ export default function ChallengeDetailPage() {
   } = useSWR(
     projectId ? ["project", projectId] : null,
     () => fetchProject(projectId!),
-    { refreshInterval: 5000 },
+    { refreshInterval: pollMs },
   );
   const { data: flags, mutate: mutateFlags } = useSWR(
     challengeId ? ["flags", challengeId] : null,
@@ -129,13 +127,13 @@ export default function ChallengeDetailPage() {
   const { data: candidates, mutate: mutateCandidates } = useSWR(
     challengeId ? ["flag-candidates", challengeId] : null,
     () => fetchFlagCandidates(challengeId),
-    { refreshInterval: 8000 },
+    { refreshInterval: streamLive ? 30_000 : 8000 },
   );
   const { data: events, mutate: mutateEvents } = useSWR(
     projectId ? ["events-project", projectId] : null,
     // 高频 task.output 由「实时过程」抽屉单独消费，动态 tab 只看状态流。
     () => fetchEvents({ project_id: projectId!, limit: 100, latest: true, exclude_kind: "task.output" }),
-    { refreshInterval: 5000 },
+    { refreshInterval: pollMs },
   );
   const { data: timeline } = useSWR(
     projectId ? ["timeline", projectId] : null,
@@ -145,18 +143,62 @@ export default function ChallengeDetailPage() {
   const { data: usage, mutate: mutateUsage } = useSWR(
     projectId ? ["usage-project", projectId] : null,
     () => fetchUsageStats({ projectId: projectId! }),
-    { refreshInterval: 15000 },
+    { refreshInterval: streamLive ? 45_000 : 15000 },
   );
 
-  // SSE 实时推送：任务事件到达即刷新本题各数据面（图/动态/候选/用量），
-  // 轮询间隔保持不变、只作为断线兜底。task.output 仍走抽屉自己的通道。
+  // SSE 实时推送：projectId 就绪后才建立定向 SSE，在线时 SWR 降频至 30s 兜底。
   const refreshRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(() => {
+    return () => {
+      if (refreshRef.current) {
+        clearTimeout(refreshRef.current);
+        refreshRef.current = null;
+      }
+    };
+  }, []);
   const { data: platformBound } = useSWR(
     challenge ? ["platform-config", challenge.competition_id] : null,
     () => fetchPlatformConfig(challenge!.competition_id),
     { revalidateOnFocus: false },
   );
-  useEventStream({
+  const workingIntentCount = project
+    ? project.intents.filter(
+        (item) => item.to === null && item.concluded_at === null && item.worker !== null,
+      ).length
+    : (challenge?.project?.working_intent_count ?? 0);
+  const isReasonRunning = Boolean(
+    project?.project.reason ?? challenge?.project?.reason,
+  );
+  const isIdleRunning =
+    challenge?.status === "running" && workingIntentCount === 0 && !isReasonRunning;
+  const dispatcher = useDispatcherStatus();
+  const { data: workersRuntime } = useSWR(
+    isIdleRunning ? "workers-runtime" : null,
+    fetchWorkersRuntime,
+    { refreshInterval: 8000 },
+  );
+  const diagMessage = React.useMemo(() => {
+    if (!isIdleRunning || !challenge) return null;
+    if (dispatcher && !dispatcher.online) return t("cd.diag.offline");
+    if (!workersRuntime) return null;
+    const matching = workersRuntime.filter(
+      (worker) =>
+        worker.enabled &&
+        (worker.categories.length === 0 || worker.categories.includes(challenge.category)),
+    );
+    if (matching.length === 0) return t("cd.diag.noWorker");
+    if (matching.every((worker) => worker.health !== "healthy" && worker.cooldown_seconds > 0)) {
+      return t("cd.diag.cooldown");
+    }
+    const available = matching.filter(
+      (worker) =>
+        worker.health === "healthy" && worker.running_slots < worker.max_running,
+    );
+    if (available.length === 0) return t("cd.diag.busy");
+    return null;
+  }, [isIdleRunning, challenge, dispatcher, workersRuntime, t]);
+  const { connected: detailStreamConnected } = useEventStream({
+    enabled: Boolean(projectId),
     project_id: projectId,
     exclude_kind: "task.output",
     onEvent: () => {
@@ -172,32 +214,18 @@ export default function ChallengeDetailPage() {
       }, 1200);
     },
   });
+  React.useEffect(() => {
+    setStreamLive(detailStreamConnected);
+  }, [detailStreamConnected]);
 
   const [selected, setSelected] = React.useState<SelectedEntity | null>(null);
-  const [flagInput, setFlagInput] = React.useState("");
-  const [flagBusy, setFlagBusy] = React.useState<FlagResult | null>(null);
-  const [platformBusy, setPlatformBusy] = React.useState(false);
-  const [notifyState, setNotifyState] = React.useState<string>(
-    typeof Notification === "undefined" ? "denied" : Notification.permission,
-  );
-  const [flagHistOpen, setFlagHistOpen] = React.useState(false);
-  const [flagHistPos, setFlagHistPos] = React.useState<{ top: number; right: number } | null>(null);
-
-  // 面板按打开瞬间的坐标定位：页面滚动或改窗口大小会漂移，直接收起最稳。
-  React.useEffect(() => {
-    if (!flagHistOpen) return;
-    const close = () => setFlagHistOpen(false);
-    window.addEventListener("scroll", close, true);
-    window.addEventListener("resize", close);
-    return () => {
-      window.removeEventListener("scroll", close, true);
-      window.removeEventListener("resize", close);
-    };
-  }, [flagHistOpen]);
   const [acting, setActing] = React.useState<string | null>(null);
   const [liveOpen, setLiveOpen] = React.useState(false);
   const [hintText, setHintText] = React.useState("");
   const [savingHint, setSavingHint] = React.useState(false);
+  const [envEditing, setEnvEditing] = React.useState(false);
+  const [envDraft, setEnvDraft] = React.useState("");
+  const [savingEnv, setSavingEnv] = React.useState(false);
   const [draft, setDraft] = React.useState<{
     title: string;
     category: ChallengeCategory;
@@ -222,54 +250,19 @@ export default function ChallengeDetailPage() {
     }
   }, [challenge, draft]);
 
-  function refreshAll() {
-    mutateProject();
-    mutateFlags();
-    mutateEvents();
-  }
+  const refreshAll = React.useCallback(() => {
+    void mutateProject();
+    void mutateFlags();
+    void mutateEvents();
+  }, [mutateProject, mutateFlags, mutateEvents]);
 
-  async function recordFlag(result: FlagResult) {
-    const candidate = flagInput.trim();
-    if (!candidate) {
-      toast.error(t("cd.flag.needInput"));
-      return;
-    }
-    const duplicate = flags?.find((flag) => flag.flag === candidate);
-    if (duplicate && duplicate.result === result) {
-      toast.info(t("cd.flag.dup"), {
-        description: `${duplicate.flag} · ${
-          duplicate.result === "correct"
-            ? t("cd.flag.dupCorrect")
-            : duplicate.result === "wrong"
-              ? t("cd.flag.dupWrong")
-              : t("cd.flag.dupPending")
-        }`,
-      });
-      return;
-    }
-    setFlagBusy(result);
-    try {
-      await createChallengeFlag(challengeId, { flag: candidate, result });
-      toast.success(
-        result === "correct"
-          ? t("cd.flag.recordedCorrect")
-          : result === "wrong"
-            ? t("cd.flag.recordedWrong")
-            : t("cd.flag.recorded"),
-        result === "correct" ? { description: t("cd.flag.wpHint") } : undefined,
-      );
-      setFlagInput("");
-      mutateFlags();
-      mutateChallenge();
-      refreshAll();
-    } catch (err) {
-      toast.error(t("cd.flag.recordFailed"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setFlagBusy(null);
-    }
-  }
+  const handleFlagChanged = React.useCallback(() => {
+    void mutateChallenge();
+    void mutateCandidates();
+    refreshAll();
+  }, [mutateChallenge, mutateCandidates, refreshAll]);
+
+  const handleCloseDrawer = React.useCallback(() => setSelected(null), []);
 
   async function run(action: string, fn: () => Promise<unknown>, done: string) {
     setActing(action);
@@ -287,49 +280,6 @@ export default function ChallengeDetailPage() {
     }
   }
 
-  // 把 flag（输入框里的，缺省用最新已验证记录）回传到绑定的 CTFd/GZCTF。
-  async function submitToPlatform() {
-    setPlatformBusy(true);
-    try {
-      const result = await submitFlagToPlatform(
-        challengeId,
-        flagInput.trim() || undefined,
-      );
-      if (result.ok) {
-        toast.success(t("ch.platform.submitOk"), {
-          description: result.detail || undefined,
-        });
-      } else {
-        toast.warning(t("ch.platform.submitWrong"), {
-          description: result.detail || result.status,
-        });
-      }
-    } catch (err) {
-      toast.error(t("ch.platform.submitFail"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setPlatformBusy(false);
-    }
-  }
-
-  async function enableDesktopNotifications() {
-    if (typeof Notification === "undefined") {
-      toast.info(t("ch.notify.desktopUnsupported"));
-      return;
-    }
-    if (Notification.permission === "granted") {
-      toast.info(t("ch.notify.desktopOn"));
-      return;
-    }
-    const permission = await Notification.requestPermission();
-    if (permission === "granted") {
-      toast.success(t("ch.notify.desktopOn"));
-    } else {
-      toast.warning(t("ch.notify.desktopBlocked"));
-    }
-  }
-
   async function injectHint() {
     if (!projectId || !hintText.trim()) return;
     setSavingHint(true);
@@ -344,6 +294,52 @@ export default function ChallengeDetailPage() {
       });
     } finally {
       setSavingHint(false);
+    }
+  }
+
+  async function injectHintAndPivot() {
+    if (!projectId || !hintText.trim() || !challenge) return;
+    setSavingHint(true);
+    try {
+      await createHint(projectId, hintText.trim());
+      await updateChallengeStatus(challenge.id, "stopped");
+      await updateChallengeStatus(challenge.id, "active");
+      toast.success(t("cd.hint.pivoted"));
+      setHintText("");
+      refreshAll();
+      mutateChallenge();
+    } catch (err) {
+      toast.error(t("cd.hints.injectFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSavingHint(false);
+    }
+  }
+
+  async function saveQuickEnv(pivot: boolean) {
+    if (!challenge) return;
+    setSavingEnv(true);
+    try {
+      const nextUrl = envDraft.trim();
+      await updateChallenge(challenge.id, { env_url: nextUrl });
+      if (pivot && challenge.status === "running") {
+        await updateChallengeStatus(challenge.id, "stopped");
+        await updateChallengeStatus(challenge.id, "active");
+        toast.success(t("cd.env.updatedPivot"));
+      } else {
+        toast.success(t("cd.env.updated"));
+      }
+      setDraft((prev) => (prev ? { ...prev, env_url: nextUrl } : prev));
+      setEnvEditing(false);
+      refreshAll();
+      mutateChallenge();
+    } catch (err) {
+      toast.error(t("cd.detail.saveFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSavingEnv(false);
     }
   }
 
@@ -480,6 +476,36 @@ export default function ChallengeDetailPage() {
             <Button
               variant="outline"
               size="sm"
+              className={cn(
+                "font-mono text-xs",
+                (challenge.priority ?? 0) > 0 && "border-primary/40 bg-primary/10 text-primary",
+              )}
+              disabled={acting !== null}
+              onClick={() =>
+                run(
+                  "pin",
+                  () =>
+                    updateChallenge(challenge.id, {
+                      priority: (challenge.priority ?? 0) > 0 ? 0 : 1,
+                    }),
+                  (challenge.priority ?? 0) > 0 ? t("ch.unpin") : t("ch.pin"),
+                )
+              }
+            >
+              {acting === "pin" ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (challenge.priority ?? 0) > 0 ? (
+                <PinOff className="size-3.5" />
+              ) : (
+                <Pin className="size-3.5" />
+              )}
+              {(challenge.priority ?? 0) > 0 ? t("ch.pinnedBadge") : t("ch.pin")}
+            </Button>
+          )}
+          {challenge.status !== "solved" && (
+            <Button
+              variant="outline"
+              size="sm"
               className="font-mono text-xs"
               disabled={acting !== null}
               onClick={() =>
@@ -551,24 +577,7 @@ export default function ChallengeDetailPage() {
             className="size-8 text-muted-foreground hover:text-destructive"
             aria-label={t("cd.delete")}
             disabled={acting !== null}
-            onClick={() => {
-              toast(t("ch.toast.confirmDelete", { title: challenge.title }), {
-                action: {
-                  label: t("c.delete"),
-                  onClick: async () => {
-                    try {
-                      await deleteChallenge(challenge.id);
-                      toast.success(t("ch.toast.deleted"));
-                      router.push("/challenges");
-                    } catch (err) {
-                      toast.error(t("ch.toast.deleteFailed"), {
-                        description: err instanceof Error ? err.message : String(err),
-                      });
-                    }
-                  },
-                },
-              });
-            }}
+            onClick={() => setDeleteOpen(true)}
           >
             {acting === "delete" ? (
               <Loader2 className="size-3.5 animate-spin" />
@@ -576,207 +585,143 @@ export default function ChallengeDetailPage() {
               <Trash2 className="size-3.5" />
             )}
           </Button>
+          <ConfirmDialog
+            open={deleteOpen}
+            onOpenChange={setDeleteOpen}
+            title={t("cd.delete")}
+            description={t("ch.toast.confirmDelete", { title: challenge.title })}
+            confirmLabel={t("c.delete")}
+            destructive
+            onConfirm={async () => {
+              setActing("delete");
+              try {
+                await deleteChallenge(challenge.id);
+                toast.success(t("ch.toast.deleted"));
+                router.push("/challenges");
+              } catch (err) {
+                toast.error(t("ch.toast.deleteFailed"), {
+                  description: err instanceof Error ? err.message : String(err),
+                });
+              } finally {
+                setActing(null);
+              }
+            }}
+          />
         </div>
       </div>
 
-      {/* Flag 提交区：输入行只留「输入 / 提交 / 记录徽章」，历史记录收进下拉面板，避免挤占 */}
-      <Card className="glass-card mt-4 flex flex-col gap-3 rounded-xl p-4">
-        <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <Flag className="size-4 shrink-0 text-success/80" />
+      {/* 动态靶机地址快捷栏：支持一键复制与快速续期换端口 */}
+      <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-background/40 px-3 py-2 text-xs">
+        <Globe className="size-3.5 shrink-0 text-primary/80" />
+        {envEditing ? (
+          <>
             <Input
-              value={flagInput}
-              onChange={(event) => setFlagInput(event.target.value)}
+              value={envDraft}
+              onChange={(event) => setEnvDraft(event.target.value)}
+              placeholder={t("cd.env.placeholder")}
+              className="h-8 min-w-[220px] flex-1 font-mono text-xs"
+              disabled={savingEnv}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && flagBusy === null) void recordFlag("correct");
+                if (event.key === "Enter" && !savingEnv) void saveQuickEnv(false);
+                if (event.key === "Escape") setEnvEditing(false);
               }}
-              placeholder={t("cd.flagPlaceholder")}
-              className="min-w-0 font-mono text-xs"
             />
-          </div>
-          <div className="flex shrink-0 gap-2">
-            {platformBound && platformBound.platform !== "none" && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 font-mono text-xs"
+              disabled={savingEnv}
+              onClick={() => void saveQuickEnv(false)}
+            >
+              {savingEnv ? <Loader2 className="size-3 animate-spin" /> : <Check className="size-3" />}
+              {t("cd.env.save")}
+            </Button>
+            {challenge.status === "running" && (
               <Button
+                type="button"
                 size="sm"
-                variant="outline"
-                className="border-primary/40 bg-primary/10 font-mono text-xs text-primary hover:bg-primary/20"
-                disabled={flagBusy !== null}
-                title={
-                  flagInput.trim()
-                    ? t("ch.platform.submitFlag")
-                    : `${t("ch.platform.submitFlag")}（${t("cd.flagPlaceholder")}）`
-                }
-                onClick={() => void submitToPlatform()}
+                className="h-8 font-mono text-xs"
+                disabled={savingEnv}
+                onClick={() => void saveQuickEnv(true)}
               >
-                {platformBusy ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <Send className="size-3.5" />
-                )}
-                {t("ch.platform.submitFlag")}
+                {savingEnv ? <Loader2 className="size-3 animate-spin" /> : <Zap className="size-3" />}
+                {t("cd.env.saveAndPivot")}
               </Button>
             )}
             <Button
-              size="sm"
-              variant="outline"
-              className="border-success/40 bg-success/10 font-mono text-xs text-success hover:bg-success/20"
-              disabled={flagBusy !== null}
-              onClick={() => recordFlag("correct")}
-            >
-              {flagBusy === "correct" ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <Check className="size-3.5" />
-              )}
-              {t("ev.flag.correct")}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className="border-destructive/40 bg-destructive/10 font-mono text-xs text-destructive hover:bg-destructive/20"
-              disabled={flagBusy !== null}
-              onClick={() => recordFlag("wrong")}
-            >
-              {flagBusy === "wrong" ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <X className="size-3.5" />
-              )}
-              {t("ev.flag.wrong")}
-            </Button>
-          </div>
-          {notifyState !== "granted" && (
-            <button
               type="button"
-              onClick={() => {
-                void enableDesktopNotifications().then(() => {
-                  if (typeof Notification !== "undefined") {
-                    setNotifyState(Notification.permission);
-                  }
-                });
-              }}
-              title={t("ch.notify.enableDesktop")}
-              className="shrink-0 rounded-full border border-border/60 bg-muted/40 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+              size="icon"
+              variant="ghost"
+              className="size-8"
+              disabled={savingEnv}
+              onClick={() => setEnvEditing(false)}
             >
-              <span className="flex items-center gap-1.5">
-                <Bell className="size-3" />
-                {t("ch.notify.enableDesktop")}
-              </span>
-            </button>
-          )}
-          {flags && flags.length > 0 && (
-            <button
-              type="button"
-              onClick={(event) => {
-                const rect = event.currentTarget.getBoundingClientRect();
-                setFlagHistPos({ top: rect.bottom + 8, right: window.innerWidth - rect.right });
-                setFlagHistOpen((open) => !open);
-              }}
-              title={t("cd.flag.hist")}
-              className={cn(
-                "shrink-0 rounded-full border px-2.5 py-1.5 font-mono text-[11px] transition-colors",
-                flagHistOpen
-                  ? "border-primary/60 bg-primary/10 text-primary"
-                  : "border-border/60 bg-muted/40 text-muted-foreground hover:border-primary/40 hover:text-foreground",
-              )}
-            >
-              <span className="flex items-center gap-1.5">
-                <History className="size-3" />
-                <span className="text-success">✓{flags.filter((f) => f.result === "correct").length}</span>
-                <span className="text-destructive">✕{flags.filter((f) => f.result === "wrong").length}</span>
-              </span>
-            </button>
-          )}
-        </div>
-        {/* 历史面板 Portal 到 body：卡片 backdrop-filter 会创建层叠上下文，
-            普通绝对定位会被下方 Tabs 区盖住；挂到 body 才能浮在最上层。 */}
-        {flagHistOpen && flags && flags.length > 0 && flagHistPos && createPortal(
+              <X className="size-3.5" />
+            </Button>
+          </>
+        ) : (
           <>
-            {/* 透明遮罩：点面板外任意处收起 */}
-            <div className="fixed inset-0 z-[60]" onClick={() => setFlagHistOpen(false)} />
-            <div
-              className="fixed z-[70] w-72 overflow-hidden rounded-lg border border-border/70 bg-popover shadow-[0_18px_44px_-18px_oklch(0.06_0.02_250/90%)] sm:w-80"
-              style={{ top: flagHistPos.top, right: flagHistPos.right }}
+            <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
+              {challenge.env_url || t("cd.env.placeholder")}
+            </span>
+            {challenge.env_url && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 font-mono text-[11px]"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(challenge.env_url);
+                    toast.success(t("ch.card.envCopied"));
+                  } catch {
+                    toast.error(t("ch.toast.actionFailed"));
+                  }
+                }}
+              >
+                <Copy className="size-3" />
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-7 gap-1 px-2 font-mono text-[11px] text-primary hover:text-primary"
+              onClick={() => {
+                setEnvDraft(challenge.env_url || "");
+                setEnvEditing(true);
+              }}
             >
-              <div className="flex items-center gap-1.5 border-b border-border/50 px-3 py-2 font-mono text-[11px] text-muted-foreground">
-                <History className="size-3" />
-                {t("cd.flag.hist")} · {flags.length}
-              </div>
-              <div className="max-h-64 overflow-y-auto">
-                {[...flags].reverse().map((flag) => (
-                  <button
-                    key={flag.id}
-                    type="button"
-                    title={t("cd.flag.histRefill")}
-                    onClick={() => {
-                      setFlagInput(flag.flag);
-                      setFlagHistOpen(false);
-                      toast.info(t("cd.candidates.filled"), { description: flag.flag });
-                    }}
-                    className="flex w-full items-start gap-2 border-b border-border/40 px-3 py-2 text-left transition-colors last:border-b-0 hover:bg-primary/5"
-                  >
-                    {flag.result === "correct" ? (
-                      <Check className="mt-0.5 size-3.5 shrink-0 text-success" />
-                    ) : flag.result === "wrong" ? (
-                      <X className="mt-0.5 size-3.5 shrink-0 text-destructive" />
-                    ) : (
-                      <span className="mt-0.5 size-3.5 shrink-0 rounded-full border border-border bg-muted/40" />
-                    )}
-                    <span className="min-w-0 flex-1 break-all font-mono text-[12px] leading-relaxed text-foreground">
-                      {flag.flag}
-                    </span>
-                    <span className="shrink-0 pt-0.5 font-mono text-[10px] text-muted-foreground/60">
-                      {clockOf(flag.created_at)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </>,
-          document.body,
+              <Pencil className="size-3" />
+              {t("cd.env.edit")}
+            </Button>
+          </>
         )}
-        {candidates && candidates.length > 0 && (
-          <div className="w-full rounded-lg border border-primary/30 bg-primary/5 p-2.5">
-            <div className="flex items-center gap-1.5 font-mono text-[11px] text-primary">
-              <ScanSearch className="size-3.5" />
-              {t("cd.candidates.banner")}
-            </div>
-            <div className="mt-2 space-y-1.5">
-              {candidates.map((candidate, index) => (
-                <button
-                  key={candidate.flag}
-                  type="button"
-                  title={t("cd.candidates.title")}
-                  onClick={() => {
-                    setFlagInput(candidate.flag);
-                    toast.info(t("cd.candidates.filled"), {
-                      description: t("cd.candidates.filledHint"),
-                    });
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-md border border-primary/25 bg-background/60 px-2.5 py-2 text-left transition-colors hover:border-primary/60 hover:bg-primary/10"
-                >
-                  <span className="flex size-5 shrink-0 items-center justify-center rounded border border-primary/40 bg-primary/10 font-mono text-[10px] text-primary">
-                    {index + 1}
-                  </span>
-                  <span className="min-w-0 flex-1 break-all font-mono text-[12px] leading-relaxed text-foreground">
-                    {candidate.flag}
-                  </span>
-                  <span className="shrink-0 rounded-full border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                    {candidate.source}
-                  </span>
-                  <span className="hidden shrink-0 font-mono text-[10px] text-muted-foreground/70 sm:inline">
-                    {clockOf(candidate.found_at)}
-                  </span>
-                  <span className="flex shrink-0 items-center gap-0.5 rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary">
-                    <CornerDownLeft className="size-2.5" />
-                    {t("cd.candidates.fill")}
-                  </span>
-                </button>
-              ))}
-            </div>
+      </div>
+
+      {diagMessage && (
+        <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-300">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0" />
+            <span>{diagMessage}</span>
           </div>
-        )}
-      </Card>
+          <Link
+            href="/workers"
+            className="shrink-0 font-mono underline underline-offset-4 hover:text-amber-200"
+          >
+            {t("nav.workers")}
+          </Link>
+        </div>
+      )}
+
+      <FlagSubmitCard
+        challengeId={challengeId}
+        flags={flags}
+        candidates={candidates}
+        platformBound={platformBound}
+        onChanged={handleFlagChanged}
+      />
 
       <Tabs
         value={activeTab}
@@ -796,6 +741,7 @@ export default function ChallengeDetailPage() {
               <span className="ml-1 inline-block size-1.5 rounded-full bg-success align-middle" />
             )}
           </TabsTrigger>
+          <TabsTrigger value="files" className="font-mono text-xs">文件与工作区</TabsTrigger>
           <TabsTrigger value="detail" className="font-mono text-xs">{t("cd.tab.detail")}</TabsTrigger>
         </TabsList>
 
@@ -845,11 +791,11 @@ export default function ChallengeDetailPage() {
         </TabsContent>
 
         <TabsContent value="activity" className="mt-4">
-          <Card className="glass-card max-h-[560px] rounded-xl p-5">
+          <Card className="glass-card flex max-h-[560px] flex-col rounded-xl p-5">
             {feed.length === 0 ? (
               <p className="py-8 text-center text-xs text-muted-foreground/70">{t("cd.feed.empty")}</p>
             ) : (
-              <div className="space-y-2.5">
+              <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
                 {feed.map((event) => (
                   <div key={event.id} className="flex items-start gap-2.5">
                     <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", eventDot(event.kind))} />
@@ -915,19 +861,40 @@ export default function ChallengeDetailPage() {
                 placeholder={t("cd.hints.placeholder")}
                 className="mt-3 min-h-28 font-mono text-xs"
               />
-              <Button
-                className="mt-3 self-end"
-                size="sm"
-                disabled={savingHint || !hintText.trim() || !projectId}
-                onClick={injectHint}
-              >
-                {savingHint ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <MessageSquarePlus className="size-3.5" />
+              {workingIntentCount > 0 && challenge.status === "running" && (
+                <p className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-300">
+                  {t("cd.hint.runningNote", { n: workingIntentCount })}
+                </p>
+              )}
+              <div className="mt-3 flex flex-wrap justify-end gap-2">
+                {workingIntentCount > 0 && challenge.status === "running" && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={savingHint || !hintText.trim() || !projectId}
+                    onClick={injectHintAndPivot}
+                  >
+                    {savingHint ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Zap className="size-3.5" />
+                    )}
+                    {t("cd.hint.injectInterrupt")}
+                  </Button>
                 )}
-                {t("cd.hints.inject")}
-              </Button>
+                <Button
+                  size="sm"
+                  disabled={savingHint || !hintText.trim() || !projectId}
+                  onClick={injectHint}
+                >
+                  {savingHint ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <MessageSquarePlus className="size-3.5" />
+                  )}
+                  {t("cd.hints.inject")}
+                </Button>
+              </div>
             </Card>
           </div>
         </TabsContent>
@@ -1135,76 +1102,23 @@ export default function ChallengeDetailPage() {
                 </p>
               </Card>
             )}
+          </div>
+        </TabsContent>
 
+        <TabsContent value="files" className="mt-4">
+          <div className="grid gap-5 lg:grid-cols-2">
             <AttachmentsCard challengeId={challenge.id} />
+            <WorkspaceCard challengeId={challenge.id} />
           </div>
         </TabsContent>
       </Tabs>
 
-      <Drawer
-        open={selected !== null}
-        onOpenChange={(open) => !open && setSelected(null)}
-        direction="right"
-      >
-        <DrawerContent className="w-full max-w-md overflow-y-auto p-0">
-          {selected && (
-            <>
-              <DrawerHeader className="px-6 pt-6">
-                <DrawerTitle className="font-mono">
-                  {selected.kind === "fact"
-                    ? t("cd.drawer.fact", { id: selected.data.id })
-                    : t("cd.drawer.intent", { id: selected.data.id })}
-                </DrawerTitle>
-                <DrawerDescription>
-                  {selected.kind === "fact"
-                    ? t("cd.drawer.factDesc")
-                    : t("cd.drawer.intentDesc")}
-                </DrawerDescription>
-              </DrawerHeader>
-              <div className="space-y-4 px-6 pb-8">
-                <div className="rounded-lg border border-border/60 bg-background/40 p-3">
-                  <p className="whitespace-pre-wrap font-mono text-xs leading-relaxed">
-                    {selected.data.description}
-                  </p>
-                </div>
-                {selected.kind === "intent" && (
-                  <div className="space-y-1 font-mono text-[12px] text-muted-foreground">
-                    <div>from: {selected.data.from.join(", ")}</div>
-                    <div>to: {selected.data.to ?? t("cd.drawer.unconcluded")}</div>
-                    <div>creator: {selected.data.creator}</div>
-                    <div>
-                      worker:{" "}
-                      {selected.data.worker
-                        ? `${selected.data.worker}${!selected.data.concluded_at ? t("cd.drawer.running") : ""}`
-                        : t("cd.drawer.unclaimed")}
-                    </div>
-                    <div>created: {clockOf(selected.data.created_at)}</div>
-                    {selected.data.concluded_at && (
-                      <div>concluded: {clockOf(selected.data.concluded_at)}</div>
-                    )}
-                  </div>
-                )}
-                {selected.kind === "intent" && projectId && (
-                  <div className="space-y-2">
-                    <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-                      {t("cd.drawer.process")}
-                    </p>
-                    <p className="text-[11px] text-muted-foreground/80">
-                      {t("cd.drawer.processDesc")}
-                    </p>
-                    <IntentProcessTrail
-                      projectId={projectId}
-                      intentId={selected.data.id}
-                      windowStart={selected.data.dispatched_at ?? null}
-                      windowEnd={selected.data.concluded_at ?? null}
-                    />
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-        </DrawerContent>
-      </Drawer>
+      <NodeDetailDrawer
+        selected={selected}
+        projectId={projectId}
+        onClose={handleCloseDrawer}
+        onHintInjected={refreshAll}
+      />
       <LiveProcessSheet
         projectId={projectId}
         title={challenge?.title}

@@ -19,6 +19,7 @@ import { Paperclip } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   createChallenge,
+  uploadAttachment,
   type ChallengeCategory,
   type ChallengeUpsert,
 } from "@/lib/cairn";
@@ -47,6 +48,8 @@ export function ChallengeWizard({
   const [goalText, setGoalText] = React.useState("");
   const [hint, setHint] = React.useState("");
   const [files, setFiles] = React.useState<File[]>([]);
+  const [startPaused, setStartPaused] = React.useState(false);
+  const [pinPriority, setPinPriority] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const { t } = useLang();
 
@@ -61,6 +64,8 @@ export function ChallengeWizard({
       setGoalText("");
       setHint("");
       setFiles([]);
+      setStartPaused(false);
+      setPinPriority(false);
     }
   }, [open]);
 
@@ -76,6 +81,8 @@ export function ChallengeWizard({
       category,
       difficulty: Math.min(10, Math.max(0, Number(difficulty) || 0)),
       points: Math.max(0, Number(points) || 0),
+      priority: pinPriority ? 1 : 0,
+      initial_status: startPaused ? "stopped" : "active",
       description: description.trim(),
       env_url: envUrl.trim(),
       goal_text: goalText.trim(),
@@ -89,27 +96,7 @@ export function ChallengeWizard({
         let uploaded = 0;
         for (const file of files) {
           try {
-            const form = new FormData();
-            form.append("file", file);
-            const response = await fetch(
-              `/api/cairn/challenges/${created.id}/attachments`,
-              { method: "POST", body: form },
-            );
-            if (!response.ok) {
-              let detail = `HTTP ${response.status}`;
-              try {
-                const errBody = await response.json();
-                if (errBody && typeof errBody === "object" && "detail" in errBody) {
-                  detail = String(errBody.detail);
-                }
-              } catch {
-                // 非 JSON 错误体，保留状态码
-              }
-              toast.error(t("cw.toast.attachmentFailed", { name: file.name }), {
-                description: detail,
-              });
-              continue;
-            }
+            await uploadAttachment(created.id, file);
             uploaded += 1;
           } catch (uploadError) {
             toast.error(t("cw.toast.attachmentFailed", { name: file.name }), {
@@ -287,6 +274,29 @@ export function ChallengeWizard({
               <p className="text-xs text-muted-foreground">
                 {t("cw.f.attachments.hint")}
               </p>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground select-none">
+                <input
+                  type="checkbox"
+                  checked={startPaused}
+                  onChange={(e) => setStartPaused(e.target.checked)}
+                  disabled={saving}
+                  className="size-3.5 accent-primary"
+                />
+                <span>{t("cw.startPaused")}</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground select-none">
+                <input
+                  type="checkbox"
+                  checked={pinPriority}
+                  onChange={(e) => setPinPriority(e.target.checked)}
+                  disabled={saving}
+                  className="size-3.5 accent-primary"
+                />
+                <span>{t("cw.pinPriority")}</span>
+              </label>
             </div>
           </div>
 

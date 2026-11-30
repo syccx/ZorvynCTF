@@ -209,7 +209,7 @@ def test_store_deduped_merges_into_similar_card(client, monkeypatch) -> None:
 
     monkeypatch.setattr(
         "cairn.server.writeup.call_worker_llm",
-        lambda env, prompt, timeout=None: json.dumps(
+        lambda env, prompt, timeout=None, **_: json.dumps(
             [{"title": "POP 链构造要点",
               "points": "反序列化入口可控时枚举魔术方法（__destruct/__toString），从危险 sink 反推可达链"}],
             ensure_ascii=False,
@@ -260,7 +260,7 @@ def test_store_deduped_keeps_distinct_card(client, monkeypatch) -> None:
 
     monkeypatch.setattr(
         "cairn.server.writeup.call_worker_llm",
-        lambda env, prompt, timeout=None: json.dumps(
+        lambda env, prompt, timeout=None, **_: json.dumps(
             [{"title": "音频频谱隐写", "points": "Audacity 看频谱图，LSB 用 stegsolve 逐层翻"}],
             ensure_ascii=False,
         ),
@@ -324,7 +324,7 @@ def test_store_deduped_respects_merge_cap(client, monkeypatch) -> None:
 
     monkeypatch.setattr(
         "cairn.server.writeup.call_worker_llm",
-        lambda env, prompt, timeout=None: json.dumps(
+        lambda env, prompt, timeout=None, **_: json.dumps(
             [{"title": "POP 链构造要点",
               "points": "反序列化入口可控时枚举魔术方法（__destruct/__toString），从危险 sink 反推可达链"}],
             ensure_ascii=False,

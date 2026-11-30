@@ -1,0 +1,20 @@
+[
+  {
+    "title": "Sample-RSA-Small-E",
+    "category": "crypto",
+    "difficulty": 2,
+    "points": 100,
+    "description": "Given n, e=3, c=m^3 mod n where m^3 < n. Recover the flag.",
+    "env_url": "",
+    "expected_flag": "flag{sample_cube_root}"
+  },
+  {
+    "title": "Sample-Web-Robots",
+    "category": "web",
+    "difficulty": 1,
+    "points": 100,
+    "description": "Find the hidden admin note on the target web service.",
+    "env_url": "http://127.0.0.1:9001",
+    "expected_flag": "flag{sample_robots_ok}"
+  }
+]

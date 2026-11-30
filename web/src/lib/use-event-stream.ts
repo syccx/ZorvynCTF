@@ -3,6 +3,7 @@
 import * as React from "react";
 import { toast } from "sonner";
 import {
+  fetchAllFlagCandidates,
   fetchEvents,
   fetchFlagCandidates,
   type CairnEvent,
@@ -18,21 +19,26 @@ import { useLang } from "@/lib/i18n";
  * 首连前先取当前事件尾部作游标，只消费「打开页面之后」发生的事件。
  */
 export function useEventStream(options: {
+  enabled?: boolean;
   project_id?: string | null;
   challenge_id?: string | null;
   exclude_kind?: string;
   include_kind?: string;
   onEvent?: (event: CairnEvent) => void;
 }): { connected: boolean } {
-  const { project_id, challenge_id, exclude_kind, include_kind } = options;
+  const { enabled = true, project_id, challenge_id, exclude_kind, include_kind } = options;
   const [connected, setConnected] = React.useState(false);
   const onEventRef = React.useRef(options.onEvent);
   onEventRef.current = options.onEvent;
 
-  const scopeKey = `${project_id ?? ""}|${challenge_id ?? ""}|${exclude_kind ?? ""}|${include_kind ?? ""}`;
+  const scopeKey = `${enabled ? "1" : "0"}|${project_id ?? ""}|${challenge_id ?? ""}|${exclude_kind ?? ""}|${include_kind ?? ""}`;
 
   React.useEffect(() => {
-    const [scopeProject, scopeChallenge, scopeExclude, scopeInclude] = scopeKey.split("|");
+    const [enabledFlag, scopeProject, scopeChallenge, scopeExclude, scopeInclude] = scopeKey.split("|");
+    if (enabledFlag !== "1") {
+      setConnected(false);
+      return;
+    }
     let source: EventSource | null = null;
     let disposed = false;
     let lastId = 0;
@@ -181,25 +187,27 @@ export function useFlagAlerts(challenges: ChallengeSummary[] | undefined) {
     const targets = (challenges ?? []).filter((challenge) => challenge.project_id);
     if (challenges === undefined || targets.length === 0) return;
     let cancelled = false;
-    Promise.all(
-      targets.map((challenge) =>
-        fetchFlagCandidates(challenge.id).then(
-          (entries) => [challenge.id, entries] as const,
-          () => [challenge.id, [] as { flag: string }[]] as const,
-        ),
-      ),
-    ).then((results) => {
-      if (cancelled || knownRef.current !== null) return;
-      knownRef.current = new Map(
-        results.map(([id, entries]) => [id, new Set(entries.map((entry) => entry.flag))]),
-      );
-      const pending = [...pendingRef.current];
-      pendingRef.current.clear();
-      for (const id of pending) {
-        const challenge = targets.find((c) => c.id === id);
-        if (challenge) check(challenge);
-      }
-    });
+    // 单次批量接口替代 N+1 并发扫描，避免 30-50 题赛事瞬间打满浏览器同源连接池。
+    fetchAllFlagCandidates()
+      .then((byChallenge) => {
+        if (cancelled || knownRef.current !== null) return;
+        knownRef.current = new Map(
+          targets.map((challenge) => [
+            challenge.id,
+            new Set((byChallenge[challenge.id] ?? []).map((entry) => entry.flag)),
+          ]),
+        );
+        const pending = [...pendingRef.current];
+        pendingRef.current.clear();
+        for (const id of pending) {
+          const challenge = targets.find((c) => c.id === id);
+          if (challenge) check(challenge);
+        }
+      })
+      .catch(() => {
+        if (cancelled || knownRef.current !== null) return;
+        knownRef.current = new Map();
+      });
     return () => {
       cancelled = true;
     };

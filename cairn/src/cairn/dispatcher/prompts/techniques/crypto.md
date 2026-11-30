@@ -5,7 +5,7 @@
 - RSA 题第一步永远是收集 n/e/c/p/q/q_n 的关系；对称题先看 IV 拼接方式与块结构。
 
 ## 经典路径
-- RSA：小 e 无填充直接开方；n 可分解试 factordb/小素数/费马（p、q 相近）；共模、d 泄漏、dp 泄漏各有现成公式。
+- RSA：小 e 无填充直接用 `gmpy2.iroot` 开方；n 可分解试小素数/费马（p、q 相近）/Pollard rho；共模、Wiener、d/dp 泄漏各有现成公式；容器内已预装 `pycryptodome`、`gmpy2`、`sympy`、`z3`。
 - 对称：ECB 模式想分组重排；CBC 想比特翻转与 padding oracle；流密码想 nonce 重用异或。
 - 哈希：长度扩展先确认是 Merkle-Damgård 结构（MD5/SHA1/SHA256 都适用）。
 - 格密码/椭圆曲线超纲题：找 sage；没有 sage 就用 python 的 sympy 手搓，别死磕。

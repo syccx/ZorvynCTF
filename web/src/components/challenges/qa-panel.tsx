@@ -4,42 +4,37 @@ import * as React from "react";
 import useSWR from "swr";
 import { toast } from "sonner";
 import { Loader2, MessageCircleQuestion, Send, Trash2 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import type { Components } from "react-markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
+import { ConfirmDialog } from "@/components/confirm-dialog";
+import { MarkdownView } from "@/components/markdown-view";
 import { clockOf } from "@/lib/events";
-import { clearChallengeQa, fetchChallengeQa } from "@/lib/cairn";
+import { clearChallengeQa, fetchChallengeQa, type ChallengeQa } from "@/lib/cairn";
 import { useLang } from "@/lib/i18n";
 
-// 沿用 WP 面板的 Markdown 风格，保持阅读一致。
-const MD_COMPONENTS: Components = {
-  h2: (props) => (
-    <h2 className="mt-4 border-l-2 border-primary/60 pl-2 font-mono text-sm font-bold text-primary first:mt-0" {...props} />
-  ),
-  h3: (props) => <h3 className="mt-3 font-mono text-[13px] font-semibold text-foreground" {...props} />,
-  p: (props) => <p className="my-2 text-[13px] leading-relaxed text-foreground/85" {...props} />,
-  ul: (props) => <ul className="my-2 list-disc space-y-1 pl-5 text-[13px] text-foreground/85" {...props} />,
-  ol: (props) => <ol className="my-2 list-decimal space-y-1 pl-5 text-[13px] text-foreground/85" {...props} />,
-  strong: (props) => <strong className="font-semibold text-primary" {...props} />,
-  a: (props) => <a className="text-primary underline underline-offset-2" target="_blank" rel="noreferrer" {...props} />,
-  blockquote: (props) => (
-    <blockquote className="my-2 border-l-2 border-border bg-muted/30 px-3 py-2 text-xs italic text-muted-foreground" {...props} />
-  ),
-  pre: (props) => (
-    <pre className="my-2 overflow-auto rounded-lg border border-border/60 bg-background/70 p-3 font-mono text-xs leading-relaxed [&_code]:bg-transparent [&_code]:!text-foreground/90" {...props} />
-  ),
-  code: (props) => <code className="rounded bg-muted/60 px-1 py-0.5 font-mono text-[12px] text-primary" {...props} />,
-  table: (props) => <table className="my-2 w-full border-collapse text-xs" {...props} />,
-  th: (props) => (
-    <th className="border border-border/60 bg-muted/50 px-2 py-1.5 text-left font-mono text-[12px] text-foreground" {...props} />
-  ),
-  td: (props) => <td className="border border-border/60 px-2 py-1.5 align-top text-foreground/85" {...props} />,
-  hr: () => <hr className="my-3 border-border/60" />,
-};
+const QaHistoryItem = React.memo(function QaHistoryItem({ item }: { item: ChallengeQa }) {
+  return (
+    <div className="space-y-2">
+      <div className="flex justify-end">
+        <div className="max-w-[85%] rounded-lg rounded-br-sm border border-primary/30 bg-primary/10 px-3 py-2 text-[13px] text-foreground">
+          {item.question}
+        </div>
+      </div>
+      <div className="flex justify-start">
+        <div className="max-w-[90%] rounded-lg rounded-bl-sm border border-border/60 bg-muted/30 px-3 py-2">
+          <div className="mb-1 flex items-center gap-2 font-mono text-[10px] text-muted-foreground/60">
+            <span>{item.model || "AI"}</span>
+            <span>·</span>
+            <span>{clockOf(item.created_at)}</span>
+          </div>
+          <MarkdownView content={item.answer} />
+        </div>
+      </div>
+    </div>
+  );
+});
 
 interface QaPanelProps {
   challengeId: string;
@@ -49,8 +44,19 @@ export function QaPanel({ challengeId }: QaPanelProps) {
   const { t } = useLang();
   const [question, setQuestion] = React.useState("");
   const [pending, setPending] = React.useState(false);
+  const [clearConfirmOpen, setClearConfirmOpen] = React.useState(false);
   const [live, setLive] = React.useState<{ question: string; answer: string; model: string } | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
+  const abortRef = React.useRef<AbortController | null>(null);
+  const rafRef = React.useRef<number | null>(null);
+  const liveAnswerRef = React.useRef("");
+
+  React.useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
 
   // 历史（后端倒序返回）→ 界面正序展示。
   const { data: history, isLoading, mutate } = useSWR(
@@ -67,15 +73,27 @@ export function QaPanel({ challengeId }: QaPanelProps) {
   async function runAsk() {
     const q = question.trim();
     if (!q || pending) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    liveAnswerRef.current = "";
     setPending(true);
     setLive({ question: q, answer: "", model: "" });
     setQuestion("");
+
+    const flushLive = () => {
+      rafRef.current = null;
+      const text = liveAnswerRef.current;
+      setLive((prev) => (prev ? { ...prev, answer: text } : prev));
+    };
+
     try {
-      // 流式端点：逐 token 更新气泡，完成后历史里会出现同一条，再切回历史视图。
+      // 流式端点：按动画帧节流合并 token 更新，切换/卸载时自动 abort 上游流。
       const resp = await fetch(`/api/cairn/challenges/${challengeId}/ask/stream`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ question: q }),
+        signal: controller.signal,
       });
       if (!resp.ok || !resp.body) {
         const detail = await resp.text().catch(() => "");
@@ -95,11 +113,19 @@ export function QaPanel({ challengeId }: QaPanelProps) {
           if (!line) continue;
           const event = JSON.parse(line.slice(5).trim());
           if (event.type === "delta") {
-            setLive((prev) =>
-              prev ? { ...prev, answer: prev.answer + event.text } : prev
-            );
+            liveAnswerRef.current += event.text;
+            if (rafRef.current === null) {
+              rafRef.current = requestAnimationFrame(flushLive);
+            }
           } else if (event.type === "done") {
-            setLive((prev) => (prev ? { ...prev, model: event.model ?? "" } : prev));
+            if (rafRef.current !== null) {
+              cancelAnimationFrame(rafRef.current);
+              rafRef.current = null;
+            }
+            const finalAnswer = liveAnswerRef.current;
+            setLive((prev) =>
+              prev ? { ...prev, answer: finalAnswer, model: event.model ?? "" } : prev
+            );
           } else if (event.type === "error") {
             throw new Error(event.message || "stream error");
           }
@@ -108,6 +134,7 @@ export function QaPanel({ challengeId }: QaPanelProps) {
       await mutate();
       setLive(null);
     } catch (err) {
+      if (controller.signal.aborted) return;
       toast.error(t("cd.qa.failed"), {
         description: err instanceof Error ? err.message : String(err),
       });
@@ -115,11 +142,17 @@ export function QaPanel({ challengeId }: QaPanelProps) {
       setLive((prev) => (prev && prev.answer ? prev : null));
       await mutate();
     } finally {
-      setPending(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setPending(false);
+      }
     }
   }
 
   async function runClear() {
+    abortRef.current?.abort();
     try {
       await clearChallengeQa(challengeId);
       setLive(null);
@@ -148,7 +181,7 @@ export function QaPanel({ challengeId }: QaPanelProps) {
           size="sm"
           className="h-7 font-mono text-xs text-muted-foreground"
           disabled={pending || (!history && !live) || ordered.length + (live ? 1 : 0) === 0}
-          onClick={runClear}
+          onClick={() => setClearConfirmOpen(true)}
         >
           <Trash2 className="size-3.5" />
           {t("cd.qa.clear")}
@@ -164,25 +197,7 @@ export function QaPanel({ challengeId }: QaPanelProps) {
         ) : (
           <>
             {ordered.map((item) => (
-              <div key={item.id} className="space-y-2">
-                <div className="flex justify-end">
-                  <div className="max-w-[85%] rounded-lg rounded-br-sm border border-primary/30 bg-primary/10 px-3 py-2 text-[13px] text-foreground">
-                    {item.question}
-                  </div>
-                </div>
-                <div className="flex justify-start">
-                  <div className="max-w-[90%] rounded-lg rounded-bl-sm border border-border/60 bg-muted/30 px-3 py-2">
-                    <div className="mb-1 flex items-center gap-2 font-mono text-[10px] text-muted-foreground/60">
-                      <span>{item.model || "AI"}</span>
-                      <span>·</span>
-                      <span>{clockOf(item.created_at)}</span>
-                    </div>
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
-                      {item.answer}
-                    </ReactMarkdown>
-                  </div>
-                </div>
-              </div>
+              <QaHistoryItem key={item.id} item={item} />
             ))}
             {live && (
               <div className="space-y-2">
@@ -205,9 +220,7 @@ export function QaPanel({ challengeId }: QaPanelProps) {
                             <span>{live.model}</span>
                           </div>
                         )}
-                        <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
-                          {live.answer}
-                        </ReactMarkdown>
+                        <MarkdownView content={live.answer} />
                         {pending && (
                           <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-primary align-middle" />
                         )}
@@ -220,6 +233,15 @@ export function QaPanel({ challengeId }: QaPanelProps) {
           </>
         )}
       </div>
+
+      <ConfirmDialog
+        open={clearConfirmOpen}
+        onOpenChange={setClearConfirmOpen}
+        title={t("cd.qa.clear")}
+        description={t("cd.qa.hint")}
+        destructive
+        onConfirm={runClear}
+      />
 
       <div className="mt-3 flex items-end gap-2">
         <Textarea

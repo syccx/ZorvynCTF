@@ -3,7 +3,7 @@
     <赛事名>/
       <题名>/
         题目/题目信息.docx + 附件原文件（无附件则只有 docx）
-        WP/<题名>-WP.docx（仅已生成 WP 的题）
+        WP/<题名>-WP-{submit,rookie}.{md,docx} + assets/证据图片
 
 Only solved challenges (solved_at IS NOT NULL) are included. The challenge
 info doc deliberately omits the flag — the WP already carries it (user call,
@@ -14,13 +14,23 @@ pulled libraries and intermediate junk, e.g. jabcode's allshapes.png).
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 import zipfile
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
-from cairn.server import db
+from cairn.server import db, writeup_assets
 from cairn.server.docx_export import docx_bytes
+
+# 已压缩格式二次 DEFLATE 几乎零收益且极耗 CPU/内存，直接原样 STORED 打包。
+_PRECOMPRESSED_EXTS = frozenset({
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".apk", ".jar", ".whl",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mkv", ".mp3", ".flac",
+    ".pdf", ".docx", ".xlsx", ".pptx",
+})
 
 # Windows 禁止字符 + 保留名；macOS/Linux 解压后传回 Windows 同样会炸，统一清洗。
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -76,13 +86,27 @@ def challenge_info_markdown(row) -> str:
     return "\n".join(parts)
 
 
-def build_archive(conn, competition_id: str) -> tuple[bytes, str, int, list[str]]:
-    """Return (zip_bytes, competition_name, included_count, missing_wp_titles).
+def _stored_versions(conn, challenge_id: str) -> dict:
+    rows = conn.execute(
+        "SELECT mode, markdown, model, created_at, status FROM challenge_writeup_versions "
+        "WHERE challenge_id = ?", (challenge_id,),
+    ).fetchall()
+    if rows:
+        return {row["mode"]: row for row in rows
+                if row["status"] == "ready" and row["markdown"].strip()}
+    # Older integrations may still insert directly into the compatibility table.
+    # Such a historical WP has rookie semantics; never relabel it as submission.
+    legacy = conn.execute(
+        "SELECT markdown, model, created_at FROM challenge_writeups WHERE challenge_id = ?",
+        (challenge_id,),
+    ).fetchone()
+    return {"rookie": legacy} if legacy and legacy["markdown"].strip() else {}
 
-    Raises KeyError-equivalent via caller when the competition doesn't exist;
-    returns an empty archive body when nothing is solved yet (caller decides
-    whether that's a 404).
-    """
+
+def _collect_archive_snapshot(conn, competition_id: str, mode: str = "both") -> dict[str, Any]:
+    if mode not in ("submit", "rookie", "both"):
+        raise ValueError("Supported writeup modes: submit, rookie, both")
+    selected_modes = ("submit", "rookie") if mode == "both" else (mode,)
     comp = conn.execute(
         "SELECT id, name FROM competitions WHERE id = ?", (competition_id,)
     ).fetchone()
@@ -92,28 +116,84 @@ def build_archive(conn, competition_id: str) -> tuple[bytes, str, int, list[str]
     rows = conn.execute(
         """
         SELECT c.id, c.title, c.category, c.points, c.difficulty, c.description,
-               c.env_url, c.goal_text, c.solved_at, c.project_id,
-               w.markdown AS wp_markdown, w.model AS wp_model,
-               w.created_at AS wp_created_at
+               c.env_url, c.goal_text, c.solved_at, c.project_id
         FROM challenges c
-        LEFT JOIN challenge_writeups w ON w.challenge_id = c.id
         WHERE c.competition_id = ? AND c.solved_at IS NOT NULL
         ORDER BY c.solved_at, c.id
         """,
         (competition_id,),
     ).fetchall()
 
-    comp_name = safe_name(comp["name"], comp["id"])
-    seen_challenges: set[str] = set()
-    seen_files: set[str] = set()
-    missing_wp: list[str] = []
-    included = 0
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        row_dict = dict(row)
+        att_files: list[str] = []
+        if row_dict["project_id"]:
+            att_rows = conn.execute(
+                "SELECT filename FROM challenge_attachments WHERE challenge_id = ? "
+                "ORDER BY created_at, id",
+                (row_dict["id"],),
+            ).fetchall()
+            att_files = [att["filename"] for att in att_rows]
 
-    buffer = BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        versions_raw = _stored_versions(conn, row_dict["id"])
+        versions = {k: dict(v) for k, v in versions_raw.items()}
+        resolver = writeup_assets.challenge_image_resolver(conn, row_dict["id"])
+        exported_versions: dict[str, dict[str, Any]] = {}
+        resolved_images: dict[str, Path] = {}
+        for wp_mode in selected_modes:
+            version = versions.get(wp_mode)
+            if version is None:
+                continue
+            exported_markdown, assets = writeup_assets.export_markdown(
+                version["markdown"], resolver,
+            )
+            # 预先在短事务内解析全部图片路径，后续写 ZIP 无需再触碰 SQLite。
+            local_map: dict[str, Path] = {}
+            for match in re.finditer(r"!\[[^\]]*\]\(([^)\s]+)", version["markdown"]):
+                src = match.group(1)
+                resolved = resolver(src)
+                if resolved is not None:
+                    local_map[src] = resolved
+            resolved_images.update(local_map)
+            exported_versions[wp_mode] = {
+                "markdown": version["markdown"],
+                "exported_markdown": exported_markdown,
+                "assets": assets,
+                "model": version.get("model") or "",
+                "created_at": version.get("created_at") or "",
+            }
+        items.append({
+            "row": row_dict,
+            "att_files": att_files,
+            "versions": exported_versions,
+            "resolved_images": resolved_images,
+        })
+
+    return {
+        "comp_id": comp["id"],
+        "comp_name": comp["name"],
+        "mode": mode,
+        "selected_modes": selected_modes,
+        "items": items,
+    }
+
+
+def _write_archive_from_snapshot(
+    snapshot: dict[str, Any], target
+) -> tuple[str, int, list[str]]:
+    comp_name = safe_name(snapshot["comp_name"], snapshot["comp_id"])
+    mode = snapshot["mode"]
+    selected_modes = snapshot["selected_modes"]
+    items = snapshot["items"]
+    seen_challenges: set[str] = set()
+    missing_wp: list[str] = []
+
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
         # UTF-8 文件名：Python zipfile 对非 ASCII 名自动置 UTF-8 标志位，
         # Windows 11 资源管理器 / 7-Zip / WinRAR / macOS 均正常解压。
-        for row in rows:
+        for item in items:
+            row = item["row"]
             title = safe_name(row["title"], row["id"])
             folder = _dedupe(seen_challenges, title, row["id"])
 
@@ -127,34 +207,70 @@ def build_archive(conn, competition_id: str) -> tuple[bytes, str, int, list[str]
 
             if row["project_id"]:
                 att_dir = db.attachments_dir_for(row["project_id"])
-                att_rows = conn.execute(
-                    "SELECT filename FROM challenge_attachments WHERE challenge_id = ? "
-                    "ORDER BY created_at, id",
-                    (row["id"],),
-                ).fetchall()
                 seen_att: set[str] = set()
-                for att in att_rows:
-                    filename = safe_name(att["filename"], "attachment.bin")
+                for orig_name in item["att_files"]:
+                    filename = safe_name(orig_name, "attachment.bin")
                     filename = _dedupe(seen_att, filename, "attachment.bin")
-                    path = att_dir / att["filename"]
+                    path = att_dir / orig_name
                     if not path.is_file():
                         continue  # 库里有记录但盘上已丢：跳过，不阻塞整包
+                    compress_type = (
+                        zipfile.ZIP_STORED
+                        if path.suffix.lower() in _PRECOMPRESSED_EXTS
+                        else zipfile.ZIP_DEFLATED
+                    )
                     # 按原字节写入，只重命名不重编码
-                    zf.write(path, f"{comp_name}/{folder}/题目/{filename}")
+                    zf.write(
+                        path,
+                        f"{comp_name}/{folder}/题目/{filename}",
+                        compress_type=compress_type,
+                    )
 
-            # ---- WP/：仅已生成 WP 的题 ----
-            if row["wp_markdown"]:
+            # ---- WP/：各版本各自导出，图片随 Markdown 离线打包并嵌入 Word ----
+            versions = item["versions"]
+            resolved_images: dict[str, Path] = item["resolved_images"]
+            written_assets: set[str] = set()
+            alias_written = False
+            for wp_mode in selected_modes:
+                version = versions.get(wp_mode)
+                if version is None:
+                    continue
+                wp_folder = f"{comp_name}/{folder}/WP"
+                stem = f"{title}-WP-{wp_mode}"
+                zf.writestr(f"{wp_folder}/{stem}.md", version["exported_markdown"])
                 wp_doc = docx_bytes(
-                    f"{row['title']} · Writeup",
-                    f"由 {row['wp_model'] or 'CairnCTF 自动整理'} 生成 · "
-                    f"{(row['wp_created_at'] or '')[:10]}",
-                    row["wp_markdown"],
+                    f"{row['title']} · Writeup · {'提交版' if wp_mode == 'submit' else '小白版'}",
+                    f"由 {version['model'] or 'Zorvyn CTF 操作台'} 生成 · "
+                    f"{(version['created_at'] or '')[:10]}",
+                    version["markdown"],
+                    image_resolver=resolved_images.get,
                 )
-                wp_name = _dedupe(seen_files, f"{title}-WP.docx", "WP.docx")
-                zf.writestr(f"{comp_name}/{folder}/WP/{wp_name}", wp_doc)
-                included += 1
-            else:
+                zf.writestr(f"{wp_folder}/{stem}.docx", wp_doc)
+                if mode == "both" and not alias_written:
+                    # Preserve the historical filename for existing consumers.
+                    zf.writestr(f"{wp_folder}/{title}-WP.docx", wp_doc)
+                    alias_written = True
+                for relative, path in version["assets"].items():
+                    if relative not in written_assets:
+                        compress_type = (
+                            zipfile.ZIP_STORED
+                            if path.suffix.lower() in _PRECOMPRESSED_EXTS
+                            else zipfile.ZIP_DEFLATED
+                        )
+                        zf.write(
+                            path,
+                            f"{wp_folder}/{relative}",
+                            compress_type=compress_type,
+                        )
+                        written_assets.add(relative)
+            # ---- WP/解题产物/：打包工作区里解题生成的所有脚本、截图与产物 ----
+            if row["project_id"]:
+                _write_workspace_artifacts(zf, row["project_id"], f"{comp_name}/{folder}/WP/解题产物")
+            missing_modes = [value for value in selected_modes if value not in versions]
+            if len(missing_modes) == len(selected_modes):
                 missing_wp.append(row["title"])
+            elif missing_modes:
+                missing_wp.append(f"{row['title']}（缺 {', '.join(missing_modes)}）")
 
         if missing_wp:
             listing = "\n".join(f"- {t}" for t in missing_wp)
@@ -165,4 +281,122 @@ def build_archive(conn, competition_id: str) -> tuple[bytes, str, int, list[str]
                 + "\n",
             )
 
-    return buffer.getvalue(), comp["name"], len(rows), missing_wp
+    return snapshot["comp_name"], len(items), missing_wp
+
+
+_WS_SKIP_DIRS = frozenset({".git", ".agents", ".claude", "__pycache__", "node_modules", ".venv", ".cache"})
+_WS_MAX_FILE_BYTES = 10 * 1024 * 1024
+_WS_MAX_TOTAL_BYTES = 30 * 1024 * 1024
+
+
+def _write_workspace_artifacts(zf: zipfile.ZipFile, project_id: str, zip_prefix: str) -> None:
+    """Copy solve artifacts (scripts, recovered files, screenshots) into WP/解题产物/."""
+    import io
+    import json
+    import subprocess
+    import tarfile
+
+    try:
+        with db.get_conn() as conn:
+            cfg_row = conn.execute("SELECT runtime_json, local_json FROM app_config WHERE id = 1").fetchone()
+    except Exception:  # noqa: BLE001
+        cfg_row = None
+    runtime = json.loads(cfg_row["runtime_json"]) if (cfg_row and cfg_row["runtime_json"]) else {}
+    local_cfg = json.loads(cfg_row["local_json"]) if (cfg_row and cfg_row["local_json"]) else {}
+    execution = runtime.get("execution", "container")
+
+    written_total = 0
+    if execution == "local":
+        ws_root = Path(local_cfg.get("workspace_root") or (Path.home() / ".local" / "share" / "cairn" / "workspaces"))
+        pdir = ws_root / project_id
+        if not pdir.is_dir():
+            return
+        root_resolved = pdir.resolve()
+        for dirpath, dirnames, filenames in os.walk(pdir, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d not in _WS_SKIP_DIRS]
+            for fn in filenames:
+                if fn in ("AGENTS.md", "CLAUDE.md"):
+                    continue
+                full = Path(dirpath) / fn
+                if full.is_symlink() or not full.is_file():
+                    continue
+                try:
+                    resolved = full.resolve()
+                    if not resolved.is_relative_to(root_resolved):
+                        continue
+                    sz = resolved.stat().st_size
+                    if sz > _WS_MAX_FILE_BYTES or written_total + sz > _WS_MAX_TOTAL_BYTES:
+                        continue
+                    rel_posix = resolved.relative_to(root_resolved).as_posix()
+                    compress_type = (
+                        zipfile.ZIP_STORED
+                        if resolved.suffix.lower() in _PRECOMPRESSED_EXTS
+                        else zipfile.ZIP_DEFLATED
+                    )
+                    zf.write(resolved, f"{zip_prefix}/{rel_posix}", compress_type=compress_type)
+                    written_total += sz
+                except OSError:
+                    continue
+    else:
+        cname = f"cairn-dispatch-{project_id}"
+        try:
+            # docker cp works on BOTH running and stopped containers!
+            cp_proc = subprocess.run(
+                ["docker", "cp", f"{cname}:/home/kali/workspace/.", "-"],
+                capture_output=True,
+                timeout=15,
+            )
+            if cp_proc.returncode != 0 or not cp_proc.stdout:
+                return
+            with tarfile.open(fileobj=io.BytesIO(cp_proc.stdout), mode="r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    rel = member.name.lstrip("./")
+                    if not rel or rel in ("AGENTS.md", "CLAUDE.md"):
+                        continue
+                    parts = rel.split("/")
+                    if any(p in _WS_SKIP_DIRS for p in parts):
+                        continue
+                    if member.size > _WS_MAX_FILE_BYTES or written_total + member.size > _WS_MAX_TOTAL_BYTES:
+                        continue
+                    fh = tf.extractfile(member)
+                    if fh is None:
+                        continue
+                    data = fh.read()
+                    compress_type = (
+                        zipfile.ZIP_STORED
+                        if Path(rel).suffix.lower() in _PRECOMPRESSED_EXTS
+                        else zipfile.ZIP_DEFLATED
+                    )
+                    zf.writestr(f"{zip_prefix}/{rel}", data, compress_type=compress_type)
+                    written_total += len(data)
+        except Exception:  # noqa: BLE001
+            return
+
+
+def build_archive(conn, competition_id: str, mode: str = "both") -> tuple[bytes, str, int, list[str]]:
+    """Return (zip_bytes, competition_name, included_count, missing_wp_titles)."""
+    snapshot = _collect_archive_snapshot(conn, competition_id, mode=mode)
+    buffer = BytesIO()
+    comp_name, included, missing_wp = _write_archive_from_snapshot(snapshot, buffer)
+    return buffer.getvalue(), comp_name, included, missing_wp
+
+
+def build_archive_file(competition_id: str, mode: str = "both") -> tuple[Path, str, int, list[str]]:
+    """Build the replay ZIP into a temporary file on disk so large attachments
+    never blow up server RAM or hold a SQLite read snapshot during compression.
+    Caller owns cleanup of the returned Path.
+    """
+    with db.get_conn() as conn:
+        snapshot = _collect_archive_snapshot(conn, competition_id, mode=mode)
+
+    fd, raw_path = tempfile.mkstemp(prefix=f"cairn-archive-{competition_id}-", suffix=".zip")
+    os.close(fd)
+    temp_path = Path(raw_path)
+    try:
+        comp_name, included, missing_wp = _write_archive_from_snapshot(snapshot, temp_path)
+        return temp_path, comp_name, included, missing_wp
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise

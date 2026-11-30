@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Send an HTTP request and record it to Cairn's /traffic/record endpoint.
+
+Usage:
+    ctf-http-record <METHOD> <URL> [-H "Key: Value"]... [-d "body"]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="HTTP request helper with Cairn traffic recording")
+    parser.add_argument("method", help="HTTP method (GET, POST, PUT, ...)")
+    parser.add_argument("url", help="Target URL")
+    parser.add_argument("-H", "--header", action="append", default=[], help="Request header 'Key: Value'")
+    parser.add_argument("-d", "--data", default="", help="Request body")
+    parser.add_argument("-t", "--timeout", type=int, default=15, help="Timeout seconds")
+    args = parser.parse_args()
+
+    headers: dict[str, str] = {}
+    for h in args.header:
+        if ":" in h:
+            k, v = h.split(":", 1)
+            headers[k.strip()] = v.strip()
+
+    req = urllib.request.Request(
+        args.url,
+        data=args.data.encode("utf-8") if args.data else None,
+        headers=headers,
+        method=args.method.upper(),
+    )
+    started = time.perf_counter()
+    status_code = 0
+    resp_headers = ""
+    resp_body = ""
+    try:
+        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+            status_code = resp.status
+            resp_headers = str(resp.headers)
+            resp_body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        status_code = exc.code
+        resp_headers = str(exc.headers)
+        resp_body = exc.read().decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001
+        print(f"Request failed: {exc}", file=sys.stderr)
+        return 1
+    duration_ms = int((time.perf_counter() - started) * 1000)
+
+    # Best-effort record to Cairn server
+    server = os.environ.get("CAIRN_SERVER_URL", "").rstrip("/")
+    if server:
+        record = {
+            "project_id": os.environ.get("CAIRN_PROJECT_ID") or None,
+            "challenge_id": os.environ.get("CAIRN_CHALLENGE_ID") or None,
+            "method": args.method.upper(),
+            "url": args.url,
+            "status_code": status_code,
+            "req_headers": "\n".join(f"{k}: {v}" for k, v in headers.items()),
+            "req_body": args.data,
+            "resp_headers": resp_headers,
+            "resp_body": resp_body,
+            "duration_ms": duration_ms,
+        }
+        rec_req = urllib.request.Request(
+            f"{server}/traffic/record",
+            data=json.dumps(record).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        token = os.environ.get("CAIRN_ACCESS_TOKEN", "").strip()
+        if token:
+            rec_req.add_header("Authorization", f"Bearer {token}")
+        try:
+            urllib.request.urlopen(rec_req, timeout=5).close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    print(f"HTTP {status_code} ({duration_ms}ms)")
+    print(resp_body[:4000])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
