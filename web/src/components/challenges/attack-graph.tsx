@@ -29,13 +29,13 @@ import {
 } from "lucide-react";
 import "@xyflow/react/dist/style.css";
 import { cn } from "@/lib/utils";
-import type { CairnIntent, Fact } from "@/lib/cairn";
+import type { ZorvynIntent, Fact } from "@/lib/zorvyn";
 import { useLang, type DictKey } from "@/lib/i18n";
 
 /** Which graph entity a drawer should display. */
 export type SelectedEntity =
   | { kind: "fact"; data: Fact }
-  | { kind: "intent"; data: CairnIntent };
+  | { kind: "intent"; data: ZorvynIntent };
 
 type IntentState = "pending" | "running" | "concluded";
 
@@ -44,7 +44,7 @@ type IntentData = { id: string; state: IntentState; worker: string | null; reach
 type FactFlowNode = FlowNode<FactData, "fact">;
 type IntentFlowNode = FlowNode<IntentData, "intent">;
 
-function intentState(intent: CairnIntent): IntentState {
+function intentState(intent: ZorvynIntent): IntentState {
   if (intent.concluded_at && intent.to) return "concluded";
   if (intent.worker) return "running";
   return "pending";
@@ -237,7 +237,7 @@ function minimapNodeColor(node: FlowNode): string {
   return "var(--color-muted-foreground)";
 }
 
-function graphSignature(facts: Fact[], intents: CairnIntent[], filter: GraphFilter): string {
+function graphSignature(facts: Fact[], intents: ZorvynIntent[], filter: GraphFilter): string {
   const f = facts.map((x) => `${x.id}:${x.description.length}:${x.description.slice(0, 24)}`).join("|");
   const i = intents
     .map((x) => `${x.id}:${x.from.join(",")}:${x.to ?? ""}:${x.worker ?? ""}:${x.concluded_at ?? ""}`)
@@ -256,9 +256,9 @@ const FILTER_KEYS: Record<GraphFilter, DictKey> = {
 /** Filter down to a coherent subgraph: keep origin/goal + facts touched by kept intents. */
 function filterGraph(
   facts: Fact[],
-  intents: CairnIntent[],
+  intents: ZorvynIntent[],
   filter: GraphFilter,
-): { facts: Fact[]; intents: CairnIntent[] } {
+): { facts: Fact[]; intents: ZorvynIntent[] } {
   if (filter === "all") return { facts, intents };
   const keptIntents = intents.filter((intent) => {
     const state = intentState(intent);
@@ -277,7 +277,7 @@ function filterGraph(
 
 interface AttackGraphProps {
   facts: Fact[];
-  intents: CairnIntent[];
+  intents: ZorvynIntent[];
   onNodeClick: (entity: SelectedEntity) => void;
 }
 

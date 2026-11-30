@@ -27,7 +27,7 @@ import {
   type FlagCandidate,
   type FlagResult,
   type PlatformConfigView,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 
 interface FlagSubmitCardProps {

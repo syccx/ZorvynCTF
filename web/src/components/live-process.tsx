@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { fetchEvents, type CairnEvent } from "@/lib/cairn";
+import { fetchEvents, type ZorvynEvent } from "@/lib/zorvyn";
 import { clockOf } from "@/lib/events";
 import { useLang, type DictKey } from "@/lib/i18n";
 import { useEventStream } from "@/lib/use-event-stream";
@@ -52,7 +52,7 @@ const BACKFILL_LIMIT = 80;
 const MAX_LINES = 600;
 
 // 面板尺寸（用户可拖右下角自由调整），按项目记忆在 localStorage。
-const SIZE_KEY = "cairn.liveProcess.size";
+const SIZE_KEY = "zorvyn.liveProcess.size";
 
 function loadSavedSize(): { w: number; h: number } | null {
   try {
@@ -74,7 +74,7 @@ function saveSize(size: { w: number; h: number }) {
   }
 }
 
-function toLine(event: CairnEvent): OutputLine | null {
+function toLine(event: ZorvynEvent): OutputLine | null {
   if (event.kind !== "task.output") return null;
   return {
     id: event.id,
@@ -111,7 +111,7 @@ const LiveProcessRow = memo(function LiveProcessRow({
   );
 });
 
-function toLines(events: CairnEvent[]): OutputLine[] {
+function toLines(events: ZorvynEvent[]): OutputLine[] {
   return events
     .map(toLine)
     .filter((line): line is OutputLine => line !== null);

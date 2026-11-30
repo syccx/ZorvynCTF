@@ -56,6 +56,7 @@ import {
   createHint,
   deleteChallenge,
   fetchChallenge,
+  fetchChallengeContainerStatus,
   fetchChallengeFlags,
   fetchEvents,
   fetchFlagCandidates,
@@ -69,7 +70,7 @@ import {
   updateChallenge,
   updateChallengeStatus,
   type ChallengeCategory,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { ALL_CATEGORIES, CATEGORY_META, STATUS_META } from "@/lib/categories";
 import { clockOf, eventDot, eventLabelKey, eventSummary } from "@/lib/events";
 import { useLang } from "@/lib/i18n";
@@ -107,6 +108,11 @@ export default function ChallengeDetailPage() {
     challengeId ? ["challenge", challengeId] : null,
     () => fetchChallenge(challengeId),
     { refreshInterval: pollMs },
+  );
+  const { data: containerStatus, mutate: mutateContainerStatus } = useSWR(
+    challengeId ? ["challenge-container-status", challengeId] : null,
+    () => fetchChallengeContainerStatus(challengeId),
+    { refreshInterval: 10000, revalidateOnFocus: false },
   );
   const projectId = challenge?.project_id ?? null;
 
@@ -552,23 +558,34 @@ export default function ChallengeDetailPage() {
             <Button
               variant="outline"
               size="sm"
-              className="font-mono text-xs"
-              disabled={acting !== null}
-              title={t("ch.card.container")}
-              onClick={() =>
-                run(
+              className={
+                containerStatus?.exists
+                  ? "border-amber-500/60 bg-amber-500/15 font-mono text-xs text-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.4)] hover:border-destructive/60 hover:bg-destructive/15 hover:text-destructive"
+                  : "font-mono text-xs text-muted-foreground/50 opacity-55"
+              }
+              disabled={acting !== null || containerStatus?.exists === false}
+              title={
+                containerStatus
+                  ? containerStatus.exists
+                    ? `容器存在（${containerStatus.state}：${containerStatus.container_name}），点击手动删除`
+                    : "容器已删除 / 不存在"
+                  : t("ch.card.container")
+              }
+              onClick={async () => {
+                await run(
                   "container",
                   () => requestContainerCleanup(challenge.id),
                   t("ch.toast.containerCleaned"),
-                )
-              }
+                );
+                setTimeout(() => void mutateContainerStatus(), 1500);
+              }}
             >
               {acting === "container" ? (
                 <Loader2 className="size-3.5 animate-spin" />
               ) : (
                 <Container className="size-3.5" />
               )}
-              {t("cd.deleteContainer")}
+              {containerStatus?.exists === false ? "容器已删" : t("cd.deleteContainer")}
             </Button>
           )}
           <Button

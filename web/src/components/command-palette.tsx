@@ -16,7 +16,7 @@ import {
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { LiveProcessSheet } from "@/components/live-process";
-import { fetchChallenges, fetchCompetitions } from "@/lib/cairn";
+import { fetchChallenges, fetchCompetitions } from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -61,10 +61,10 @@ export function CommandPalette() {
     };
     const onCustomOpen = () => setOpen(true);
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("cairn:open-palette", onCustomOpen);
+    window.addEventListener("zorvyn:open-palette", onCustomOpen);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("cairn:open-palette", onCustomOpen);
+      window.removeEventListener("zorvyn:open-palette", onCustomOpen);
     };
   }, []);
 

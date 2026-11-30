@@ -1,8 +1,8 @@
 ﻿# Rebuild the CTF worker image with hygiene built in.
 #
 # Usage:
-#   powershell -File scripts\rebuild-image.ps1               # full Kali image (cairn-kali:v2), keep old as :backup
-#   powershell -File scripts\rebuild-image.ps1 -Slim         # slim image (ghcr.io/oritera/cairn-worker-container:latest)
+#   powershell -File scripts\rebuild-image.ps1               # full Kali image (zorvyn-kali:v1), keep old as :backup
+#   powershell -File scripts\rebuild-image.ps1 -Slim         # slim image (ghcr.io/oritera/zorvyn-worker-container:latest)
 #   powershell -File scripts\rebuild-image.ps1 -NoBackup     # skip :backup tag
 #   powershell -File scripts\rebuild-image.ps1 -PruneCache   # prune BuildKit cache before build
 param(
@@ -25,9 +25,9 @@ if (-not (Test-Path -LiteralPath $Dockerfile)) {
 }
 
 if (-not $Image) {
-    $Image = if ($Slim) { 'ghcr.io/oritera/cairn-worker-container:latest' } else { 'cairn-kali:v2' }
+    $Image = if ($Slim) { 'ghcr.io/oritera/zorvyn-worker-container:latest' } else { 'zorvyn-kali:v1' }
 }
-$BackupTag = if ($Slim) { 'cairn-worker-slim:backup' } else { 'cairn-kali:backup' }
+$BackupTag = if ($Slim) { 'zorvyn-worker-slim:backup' } else { 'zorvyn-kali:backup' }
 
 function Test-DockerUp {
     (docker version --format '{{.Server.Version}}' 2>$null) -and ($LASTEXITCODE -eq 0)

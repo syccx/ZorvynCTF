@@ -14,7 +14,7 @@ out/
 .runtime-logs/
 *.log
 
-# 本地数据（数据库在 ~/.local/share/cairn，仓库不存数据）
+# 本地数据（数据库在 ~/.local/share/zorvyn，仓库不存数据）
 *.db
 *.db-wal
 *.db-shm

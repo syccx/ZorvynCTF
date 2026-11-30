@@ -51,11 +51,46 @@
 }
 
 /*
- * Zorvyn CTF — ARTEX / Linear-inspired neutral obsidian console.
- * Pure charcoal-black canvas (#09090b), crisp elevated cards (#111113),
- * hairline borders, high-contrast typography, zero neon clutter.
+ * Zorvyn CTF — ARTEX / Linear-inspired dual theme (Light + Dark Obsidian).
+ * :root = crisp Light Mode ("开灯模式"), .dark = calm Obsidian Dark Mode ("关灯模式").
  */
-:root,
+:root {
+  --background: #fafafa;
+  --foreground: #18181b;
+  --card: #ffffff;
+  --card-foreground: #18181b;
+  --popover: #ffffff;
+  --popover-foreground: #18181b;
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --secondary: #f4f4f5;
+  --secondary-foreground: #18181b;
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+  --accent: #f4f4f5;
+  --accent-foreground: #18181b;
+  --destructive: #dc2626;
+  --success: #16a34a;
+  --warning: #d97706;
+  --border: rgba(0, 0, 0, 0.085);
+  --input: rgba(0, 0, 0, 0.14);
+  --ring: rgba(124, 58, 237, 0.35);
+  --chart-1: #2563eb;
+  --chart-2: #7c3aed;
+  --chart-3: #16a34a;
+  --chart-4: #d97706;
+  --chart-5: #dc2626;
+  --radius: 0.625rem;
+  --sidebar: #f4f4f5;
+  --sidebar-foreground: #3f3f46;
+  --sidebar-primary: #18181b;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: rgba(0, 0, 0, 0.05);
+  --sidebar-accent-foreground: #18181b;
+  --sidebar-border: rgba(0, 0, 0, 0.075);
+  --sidebar-ring: rgba(124, 58, 237, 0.35);
+}
+
 .dark {
   --background: #09090b;
   --foreground: #f4f4f5;
@@ -118,20 +153,116 @@
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.12);
+    background: rgba(24, 24, 27, 0.16);
     border-radius: 4px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.22);
+    background: rgba(24, 24, 27, 0.3);
+  }
+  .dark ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.14);
+  }
+  .dark ::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.26);
   }
 }
 
-/* Clean elevated card matching ARTEX / Linear obsidian style. */
-@utility glass-card {
-  background: var(--card);
-  border: 1px solid var(--border);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  transition: border-color 150ms ease, background-color 150ms ease;
+/* Clean elevated card matching ARTEX / Linear dual theme (Frost Quartz + Obsidian Gem). */
+.glass-card {
+  background: linear-gradient(160deg, #ffffff 0%, #f9f9fb 100%);
+  border: 1px solid rgba(24, 24, 27, 0.085);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 1px 2px rgba(0, 0, 0, 0.04),
+    0 6px 18px -14px rgba(0, 0, 0, 0.12);
+  transition: border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease;
+}
+
+.dark .glass-card {
+  background: linear-gradient(160deg, #141417 0%, #0e0e11 100%);
+  border: 1px solid rgba(255, 255, 255, 0.078);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 4px 16px -10px rgba(0, 0, 0, 0.75);
+}
+
+/* Obsidian Gem (dark) / Frost Quartz (light) faceted card surface. */
+.gem-card {
+  position: relative;
+  background: linear-gradient(155deg, #ffffff 0%, #f9f9fb 58%, #f3f3f6 100%);
+  border: 1px solid rgba(24, 24, 27, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 1px 2px rgba(0, 0, 0, 0.04),
+    0 10px 24px -18px rgba(0, 0, 0, 0.16);
+  transition:
+    transform 220ms ease,
+    border-color 220ms ease,
+    box-shadow 220ms ease;
+}
+
+.gem-card:hover {
+  border-color: rgba(24, 24, 27, 0.2);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 4px 12px -4px rgba(0, 0, 0, 0.08),
+    0 16px 30px -20px rgba(0, 0, 0, 0.2);
+}
+
+.dark .gem-card {
+  background: linear-gradient(155deg, #17171b 0%, #101013 56%, #0b0b0e 100%);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.02),
+    0 10px 28px -18px rgba(0, 0, 0, 0.9);
+}
+
+.dark .gem-card:hover {
+  border-color: rgba(255, 255, 255, 0.2);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.04),
+    0 16px 36px -18px rgba(0, 0, 0, 0.95);
+}
+
+/* Faceted cover header band for Obsidian Gem / Frost Quartz cards. */
+.gem-cover {
+  position: relative;
+  background: linear-gradient(
+    132deg,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(236, 236, 240, 0.45) 48%,
+    rgba(244, 244, 246, 0.85) 100%
+  );
+}
+
+.dark .gem-cover {
+  background: linear-gradient(
+    132deg,
+    rgba(255, 255, 255, 0.065) 0%,
+    rgba(255, 255, 255, 0.015) 44%,
+    rgba(0, 0, 0, 0.24) 100%
+  );
+}
+
+/* Subtle diagonal specular facet sheen across gemstone surfaces. */
+.gem-facet-sheen {
+  background: linear-gradient(
+    118deg,
+    transparent 24%,
+    rgba(255, 255, 255, 0.42) 48%,
+    transparent 64%
+  );
+}
+
+.dark .gem-facet-sheen {
+  background: linear-gradient(
+    118deg,
+    transparent 22%,
+    rgba(255, 255, 255, 0.055) 48%,
+    transparent 66%
+  );
 }
 
 /* Hairline between stacked regions — single hue, no gradient fade. */

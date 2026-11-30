@@ -11,7 +11,7 @@ import {
   fetchAttachments,
   uploadAttachment,
   type ChallengeAttachment,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 
 export function formatBytes(size: number): string {

@@ -32,7 +32,7 @@ import {
   updateWriteup,
   type WriteupMode,
   type WriteupGenerationMode,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 import { writeupAssetUrl } from "@/lib/writeup-assets";
 
@@ -318,7 +318,7 @@ function WriteupPanelContent({ challengeId, solved }: WriteupPanelProps) {
             variant="outline"
             asChild
           >
-            <a href={`/api/cairn/challenges/${encodeURIComponent(challengeId)}/writeup.docx?mode=${mode}`} download>
+            <a href={`/api/zorvyn/challenges/${encodeURIComponent(challengeId)}/writeup.docx?mode=${mode}`} download>
               <Download className="size-3.5" />
               {t("wp.download")}
             </a>

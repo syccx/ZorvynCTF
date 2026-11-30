@@ -168,8 +168,8 @@ COPY --chmod=0755 ./bin/ctf-recon /usr/local/bin/ctf-recon
 COPY --chmod=0755 ./bin/ctf-decompile /usr/local/bin/ctf-decompile
 COPY --chmod=0755 ./bin/ctf-trace-search /usr/local/bin/ctf-trace-search
 COPY --chmod=0755 ./bin/ctf-http-record /usr/local/bin/ctf-http-record
-RUN sudo mkdir -p /usr/local/share/cairn && sudo chmod 0755 /usr/local/share/cairn
-COPY --chmod=0644 ./bin/ghidra_export.py /usr/local/share/cairn/ghidra_export.py
+RUN sudo mkdir -p /usr/local/share/zorvyn && sudo chmod 0755 /usr/local/share/zorvyn
+COPY --chmod=0644 ./bin/ghidra_export.py /usr/local/share/zorvyn/ghidra_export.py
 COPY --chown=kali:kali ./.agents /home/kali/workspace/.agents
 COPY --chown=kali:kali ./.agents /home/kali/workspace/.claude
 COPY --chown=kali:kali ./AGENTS.md /home/kali/workspace/AGENTS.md

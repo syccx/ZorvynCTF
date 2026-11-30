@@ -22,7 +22,7 @@ import {
   uploadAttachment,
   type ChallengeCategory,
   type ChallengeUpsert,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { ALL_CATEGORIES, CATEGORY_META } from "@/lib/categories";
 import { useLang } from "@/lib/i18n";
 

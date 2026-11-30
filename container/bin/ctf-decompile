@@ -20,7 +20,7 @@ from pathlib import Path
 
 MAX_OUTPUT = 6000
 GHIDRA_HEADLESS = Path(os.environ.get("GHIDRA_HEADLESS", "/opt/ghidra/support/analyzeHeadless"))
-GHIDRA_SCRIPT_DIR = Path("/usr/local/share/cairn")
+GHIDRA_SCRIPT_DIR = Path("/usr/local/share/zorvyn")
 
 
 def run(cmd: list[str], timeout: int = 25) -> tuple[int, str]:

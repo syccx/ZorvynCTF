@@ -4,9 +4,10 @@ import * as React from "react";
 import Link from "next/link";
 import useSWR from "swr";
 import { usePathname } from "next/navigation";
-import { Lock, Menu, PanelLeft, Search, Settings, TerminalSquare } from "lucide-react";
+import { Lock, Menu, Moon, PanelLeft, Search, Settings, Sun } from "lucide-react";
+import { ZorvynLogo } from "@/components/brand/zorvyn-logo";
 import { cn } from "@/lib/utils";
-import { fetchConfigVersion } from "@/lib/cairn";
+import { fetchConfigVersion } from "@/lib/zorvyn";
 import { useLang, type DictKey } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
 import {
@@ -49,13 +50,29 @@ export function Topbar() {
   const pathname = usePathname();
   const { t } = useLang();
   const [mobileNavOpen, setMobileNavOpen] = React.useState(false);
+  const [isDark, setIsDark] = React.useState(true);
+
+  React.useEffect(() => {
+    setIsDark(document.documentElement.classList.contains("dark"));
+  }, []);
+
+  function toggleTheme() {
+    const nextDark = !isDark;
+    setIsDark(nextDark);
+    document.documentElement.classList.toggle("dark", nextDark);
+    try {
+      window.localStorage.setItem("zorvyn-theme", nextDark ? "dark" : "light");
+    } catch {
+      // ignore
+    }
+  }
   const { data, error, isLoading } = useSWR("config-version", fetchConfigVersion, {
     refreshInterval: 15_000,
   });
   const { data: authInfo } = useSWR(
     "auth-status",
     async () => {
-      const res = await fetch("/api/cairn/auth/status", { cache: "no-store" });
+      const res = await fetch("/api/zorvyn/auth/status", { cache: "no-store" });
       if (!res.ok) return null;
       return (await res.json()) as { auth_required: boolean; authenticated: boolean };
     },
@@ -63,7 +80,7 @@ export function Topbar() {
   );
 
   async function handleLock() {
-    await fetch("/api/cairn/auth/logout", { method: "POST" }).catch(() => {});
+    await fetch("/api/zorvyn/auth/logout", { method: "POST" }).catch(() => {});
     window.location.reload();
   }
 
@@ -71,7 +88,7 @@ export function Topbar() {
   const segments = pathname.split("/").filter(Boolean);
 
   return (
-    <header className="sticky top-0 z-20 flex h-12 items-center justify-between gap-3 border-b border-border bg-background/95 px-4 sm:px-6">
+    <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-3 border-b border-border bg-background/95 px-4 backdrop-blur-md sm:px-6">
       <div className="flex min-w-0 items-center gap-2">
         <Button
           type="button"
@@ -89,7 +106,7 @@ export function Topbar() {
           size="icon"
           className="hidden size-7 shrink-0 text-muted-foreground hover:text-foreground md:inline-flex"
           aria-label="Collapse sidebar"
-          onClick={() => window.dispatchEvent(new Event("cairn:toggle-sidebar"))}
+          onClick={() => window.dispatchEvent(new Event("zorvyn:toggle-sidebar"))}
         >
           <PanelLeft className="size-4" />
         </Button>
@@ -99,7 +116,7 @@ export function Topbar() {
           variant="ghost"
           size="sm"
           className="hidden h-7 gap-2 rounded-md px-2 text-xs text-muted-foreground hover:bg-white/[0.05] hover:text-foreground sm:inline-flex"
-          onClick={() => window.dispatchEvent(new Event("cairn:open-palette"))}
+          onClick={() => window.dispatchEvent(new Event("zorvyn:open-palette"))}
         >
           <Search className="size-3.5" />
           <span>{t("cmd.trigger")}</span>
@@ -157,6 +174,14 @@ export function Topbar() {
           />
           <span>{state === "online" ? `v${data?.config_version ?? "?"}` : state.toUpperCase()}</span>
         </div>
+        <button
+          type="button"
+          onClick={toggleTheme}
+          title={isDark ? "切换到浅色模式（开灯）" : "切换到深色模式（关灯）"}
+          className="inline-flex size-7 items-center justify-center rounded-md border border-border bg-muted/30 text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
+        >
+          {isDark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+        </button>
         <Link
           href="/settings"
           title={t("nav.settings")}
@@ -182,8 +207,10 @@ export function Topbar() {
         <DialogContent className="max-w-xs p-4 md:hidden">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 font-mono text-sm">
-              <TerminalSquare className="size-4 text-primary" />
-              CAIRN<span className="text-primary">{"//"}</span>CTF
+              <span className="flex size-6 items-center justify-center rounded-md bg-violet-500/10 ring-1 ring-violet-500/25 dark:bg-violet-500/15 dark:ring-violet-500/30">
+                <ZorvynLogo className="size-4" />
+              </span>
+              ZORVYN
             </DialogTitle>
           </DialogHeader>
           <nav className="mt-2 flex flex-col gap-3">

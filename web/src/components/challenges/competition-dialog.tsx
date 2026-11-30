@@ -19,7 +19,7 @@ import {
   createCompetition,
   updateCompetition,
   type CompetitionSummary,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 
 interface CompetitionDialogProps {

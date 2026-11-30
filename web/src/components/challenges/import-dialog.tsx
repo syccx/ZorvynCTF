@@ -23,7 +23,7 @@ import {
   type ChallengeUpsert,
   type ImportFromPlatformResult,
   type PlatformConfigView,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { normalizeCategory } from "@/lib/categories";
 import { useLang, type DictKey } from "@/lib/i18n";
 

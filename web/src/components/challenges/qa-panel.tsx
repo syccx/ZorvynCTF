@@ -11,7 +11,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { MarkdownView } from "@/components/markdown-view";
 import { clockOf } from "@/lib/events";
-import { clearChallengeQa, fetchChallengeQa, type ChallengeQa } from "@/lib/cairn";
+import { clearChallengeQa, fetchChallengeQa, type ChallengeQa } from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 
 const QaHistoryItem = React.memo(function QaHistoryItem({ item }: { item: ChallengeQa }) {
@@ -89,7 +89,7 @@ export function QaPanel({ challengeId }: QaPanelProps) {
 
     try {
       // 流式端点：按动画帧节流合并 token 更新，切换/卸载时自动 abort 上游流。
-      const resp = await fetch(`/api/cairn/challenges/${challengeId}/ask/stream`, {
+      const resp = await fetch(`/api/zorvyn/challenges/${challengeId}/ask/stream`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ question: q }),

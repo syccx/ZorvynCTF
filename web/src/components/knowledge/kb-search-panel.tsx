@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { useLang } from "@/lib/i18n";
-import { kbSearch, type KbHit } from "@/lib/cairn";
+import { kbSearch, type KbHit } from "@/lib/zorvyn";
 
 /** 混合检索台：与比赛中 agent 收到的 {kb_section} 同源（/kb/search 混合检索）。 */
 export function KbSearchPanel() {
@@ -51,7 +51,7 @@ export function KbSearchPanel() {
       const q = query.trim();
       if (!q) return;
       try {
-        const { kbHint } = await import("@/lib/cairn");
+        const { kbHint } = await import("@/lib/zorvyn");
         const hint = await kbHint(q);
         setBlock(hint.block ?? "");
       } catch {

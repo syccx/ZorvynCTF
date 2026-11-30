@@ -13,7 +13,7 @@ interface AuthStatus {
 }
 
 /**
- * 可选访问口令守卫：服务端未设置 CAIRN_ACCESS_TOKEN 时零阻塞放行；
+ * 可选访问口令守卫：服务端未设置 ZORVYN_ACCESS_TOKEN 时零阻塞放行；
  * 开启后若未认证则弹出极简口令解锁层，通过 HttpOnly Cookie 维持会话。
  */
 export function AuthGate({ children }: { children: React.ReactNode }) {
@@ -25,7 +25,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
   React.useEffect(() => {
     let cancelled = false;
-    fetch("/api/cairn/auth/status", { cache: "no-store" })
+    fetch("/api/zorvyn/auth/status", { cache: "no-store" })
       .then((res) => (res.ok ? (res.json() as Promise<AuthStatus>) : null))
       .then((status) => {
         if (!cancelled && status && status.auth_required && !status.authenticated) {
@@ -47,7 +47,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     setSubmitting(true);
     setErrorText(null);
     try {
-      const res = await fetch("/api/cairn/auth/login", {
+      const res = await fetch("/api/zorvyn/auth/login", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ token: cleaned }),

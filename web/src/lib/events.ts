@@ -1,4 +1,4 @@
-import type { CairnEvent } from "@/lib/cairn";
+import type { ZorvynEvent } from "@/lib/zorvyn";
 import type { DictKey } from "@/lib/i18n";
 
 export interface EventKindMeta {
@@ -86,7 +86,7 @@ export function eventDot(kind: string): string {
 type Translate = (key: DictKey, params?: Record<string, string | number>) => string;
 
 /** One-line human summary for the activity feed. */
-export function eventSummary(event: CairnEvent, t: Translate): string {
+export function eventSummary(event: ZorvynEvent, t: Translate): string {
   const payload = event.payload ?? {};
   switch (event.kind) {
     case "competition.created":
@@ -160,7 +160,7 @@ export interface RunningTaskInfo {
  * Derive currently-running agent tasks by pairing task.dispatched with
  * task.finished events — the dispatcher reports both through /events.
  */
-export function deriveRunningTasks(events: CairnEvent[]): RunningTaskInfo[] {
+export function deriveRunningTasks(events: ZorvynEvent[]): RunningTaskInfo[] {
   const running = new Map<string, RunningTaskInfo>();
   for (const event of events) {
     const payload = event.payload ?? {};

@@ -26,7 +26,7 @@ import {
   fetchMaintenanceStats,
   pruneEvents,
   type AppConfigUpdate,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { WatchdogCard } from "@/components/settings/watchdog-card";
 import { downloadFromApi } from "@/lib/download";
 
@@ -84,9 +84,9 @@ interface EnvEntry {
 }
 
 const OOB_ENV_KEYS = new Set([
-  "CAIRN_OOB_HOST",
-  "CAIRN_OOB_HTTP_URL",
-  "CAIRN_OOB_DNS_DOMAIN",
+  "ZORVYN_OOB_HOST",
+  "ZORVYN_OOB_HTTP_URL",
+  "ZORVYN_OOB_DNS_DOMAIN",
 ]);
 
 function toEnvEntries(record: Record<string, string>): EnvEntry[] {
@@ -147,7 +147,7 @@ export default function SettingsPage() {
   async function downloadBackup() {
     setBackingUp(true);
     try {
-      await downloadFromApi("/api/cairn/system/backup", `cairn-backup-${Date.now()}.db`);
+      await downloadFromApi("/api/zorvyn/system/backup", `zorvyn-backup-${Date.now()}.db`);
       toast.success(t("st.toast.backedUp"));
     } catch (err) {
       toast.error(t("st.toast.backupFailed"), {
@@ -172,9 +172,9 @@ export default function SettingsPage() {
         common_env: { ...config.common_env },
       });
       setEnvEntries(toEnvEntries(config.common_env));
-      setOobHost(config.common_env.CAIRN_OOB_HOST ?? "");
-      setOobHttpUrl(config.common_env.CAIRN_OOB_HTTP_URL ?? "");
-      setOobDnsDomain(config.common_env.CAIRN_OOB_DNS_DOMAIN ?? "");
+      setOobHost(config.common_env.ZORVYN_OOB_HOST ?? "");
+      setOobHttpUrl(config.common_env.ZORVYN_OOB_HTTP_URL ?? "");
+      setOobDnsDomain(config.common_env.ZORVYN_OOB_DNS_DOMAIN ?? "");
     }
   }, [config, draft]);
 
@@ -219,9 +219,9 @@ export default function SettingsPage() {
       }
       commonEnv[trimmedKey] = entry.value;
     }
-    if (oobHost.trim()) commonEnv.CAIRN_OOB_HOST = oobHost.trim();
-    if (oobHttpUrl.trim()) commonEnv.CAIRN_OOB_HTTP_URL = oobHttpUrl.trim();
-    if (oobDnsDomain.trim()) commonEnv.CAIRN_OOB_DNS_DOMAIN = oobDnsDomain.trim();
+    if (oobHost.trim()) commonEnv.ZORVYN_OOB_HOST = oobHost.trim();
+    if (oobHttpUrl.trim()) commonEnv.ZORVYN_OOB_HTTP_URL = oobHttpUrl.trim();
+    if (oobDnsDomain.trim()) commonEnv.ZORVYN_OOB_DNS_DOMAIN = oobDnsDomain.trim();
     setSaving(true);
     try {
       await updateConfig({ ...draft, common_env: commonEnv });
@@ -510,7 +510,7 @@ export default function SettingsPage() {
                         : d
                     )
                   }
-                  placeholder="C:\Users\you\.local\share\cairn\attachments"
+                  placeholder="C:\Users\you\.local\share\zorvyn\attachments"
                   className="font-mono"
                 />
                 <p className="text-[12px] text-muted-foreground/70">
@@ -538,6 +538,36 @@ export default function SettingsPage() {
                   placeholder="4g"
                   className="font-mono"
                 />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="ct-cpu">CPU 核数上限</Label>
+                <Input
+                  id="ct-cpu"
+                  type="number"
+                  step="0.5"
+                  min={0.5}
+                  value={draft.container.cpu_limit ?? ""}
+                  onChange={(e) =>
+                    setDraft((d) =>
+                      d && d.container
+                        ? {
+                            ...d,
+                            container: {
+                              ...d.container,
+                              cpu_limit: e.target.value.trim()
+                                ? Number(e.target.value)
+                                : null,
+                            },
+                          }
+                        : d
+                    )
+                  }
+                  placeholder="2.0"
+                  className="font-mono"
+                />
+                <p className="text-[12px] text-muted-foreground/70">
+                  单容器最大可用 CPU 核数（如 2.0），防止并发爆破打满宿主机；留空不限制。
+                </p>
               </div>
               <div className="space-y-2">
                 <Label htmlFor="ct-pids">{t("st.ct.pids")}</Label>

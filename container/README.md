@@ -1,3 +1,3 @@
 ```
-docker build . -t cairn-worker-container
+docker build . -t zorvyn-worker-container
 ```

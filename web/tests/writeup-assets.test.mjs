@@ -5,15 +5,15 @@ import { writeupAssetUrl } from "../src/lib/writeup-assets.ts";
 test("maps same-challenge screenshots to the byte-preserving local proxy", () => {
   assert.equal(
     writeupAssetUrl("/challenges/ch-1/writeup/assets/step-01.png", "ch-1"),
-    "/api/cairn/challenges/ch-1/writeup/assets/step-01.png",
+    "/api/zorvyn/challenges/ch-1/writeup/assets/step-01.png",
   );
   assert.equal(
-    writeupAssetUrl("/api/cairn/challenges/ch-1/writeup/assets/evidence.jpeg", "ch-1"),
-    "/api/cairn/challenges/ch-1/writeup/assets/evidence.jpeg",
+    writeupAssetUrl("/api/zorvyn/challenges/ch-1/writeup/assets/evidence.jpeg", "ch-1"),
+    "/api/zorvyn/challenges/ch-1/writeup/assets/evidence.jpeg",
   );
   assert.equal(
     writeupAssetUrl("assets/step-01.webp", "ch-1"),
-    "/api/cairn/challenges/ch-1/writeup/assets/step-01.webp",
+    "/api/zorvyn/challenges/ch-1/writeup/assets/step-01.webp",
   );
 });
 

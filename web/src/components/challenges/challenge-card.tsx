@@ -38,7 +38,7 @@ import {
   updateChallenge,
   updateChallengeStatus,
   type ChallengeSummary,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { CATEGORY_META, STATUS_META } from "@/lib/categories";
 import { useLang } from "@/lib/i18n";
 
@@ -46,12 +46,14 @@ interface ChallengeCardProps {
   challenge: ChallengeSummary;
   onChanged: () => void;
   onOpenLive?: (projectId: string, title: string) => void;
+  containerState?: string;
 }
 
 export function ChallengeCard({
   challenge,
   onChanged,
   onOpenLive,
+  containerState,
 }: ChallengeCardProps) {
   const [acting, setActing] = React.useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = React.useState(false);
@@ -135,12 +137,24 @@ export function ChallengeCard({
 
   return (
     <Card
+      role="link"
+      tabIndex={0}
       className={cn(
-        "glass-card group relative flex cursor-pointer flex-col gap-3 overflow-hidden rounded-xl p-5 transition-all duration-300 hover:-translate-y-0.5 hover:border-primary/35",
-        pinned && "border-primary/45",
+        "gem-card group relative flex cursor-pointer flex-col gap-3 overflow-hidden rounded-xl p-5 outline-none hover:-translate-y-0.5 focus-visible:ring-2 focus-visible:ring-ring",
+        pinned && "ring-1 ring-foreground/20 dark:ring-white/20",
       )}
       onClick={() => router.push(`/challenges/${challenge.id}`)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          router.push(`/challenges/${challenge.id}`);
+        }
+      }}
     >
+      <div
+        aria-hidden
+        className="gem-facet-sheen pointer-events-none absolute inset-x-0 top-0 h-20 opacity-45 transition-opacity duration-300 group-hover:opacity-80"
+      />
       {/* 头部：分类铭牌 + 附件数 | 分值 + 状态 + 悬停箭头 */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -357,10 +371,20 @@ export function ChallengeCard({
           <Button
             variant="ghost"
             size="icon"
-            className="size-8"
-            title={t("ch.card.container")}
+            className={
+              containerState && containerState !== "missing"
+                ? "size-8 border border-amber-500/60 bg-amber-500/15 text-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.4)] hover:border-destructive/60 hover:bg-destructive/15 hover:text-destructive"
+                : "size-8 text-muted-foreground/35 opacity-50"
+            }
+            title={
+              containerState
+                ? containerState !== "missing"
+                  ? `容器存在（${containerState}），点击手动删除`
+                  : "容器已删除 / 不存在"
+                : t("ch.card.container")
+            }
             aria-label={t("ch.card.container")}
-            disabled={acting !== null}
+            disabled={acting !== null || containerState === "missing"}
             onClick={(event) => {
               event.stopPropagation();
               cleanupContainer();

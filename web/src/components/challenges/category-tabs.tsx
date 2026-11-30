@@ -2,7 +2,7 @@
 
 import { cn } from "@/lib/utils";
 import { ALL_CATEGORIES, CATEGORY_META } from "@/lib/categories";
-import type { ChallengeCategory } from "@/lib/cairn";
+import type { ChallengeCategory } from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 
 export type CategoryTabValue = ChallengeCategory | "all";

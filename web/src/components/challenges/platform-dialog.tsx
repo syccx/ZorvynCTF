@@ -28,7 +28,7 @@ import {
   updatePlatformConfig,
   type PlatformConfigView,
   type PlatformType,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 

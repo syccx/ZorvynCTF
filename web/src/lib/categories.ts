@@ -7,7 +7,7 @@ import {
   Shapes,
   type LucideIcon,
 } from "lucide-react";
-import type { ChallengeCategory, ChallengeStatus } from "@/lib/cairn";
+import type { ChallengeCategory, ChallengeStatus } from "@/lib/zorvyn";
 
 export interface CategoryMeta {
   label: string;

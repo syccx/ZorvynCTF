@@ -26,12 +26,15 @@ import {
   type NotifyTarget,
   type NotifyTargetType,
   type StagnationConfig,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 
 const NOTIFY_TYPE_KEYS: Record<NotifyTargetType, DictKey> = {
   ntfy: "st.wd.type.ntfy",
   bark: "st.wd.type.bark",
   wecom: "st.wd.type.wecom",
+  feishu: "st.wd.type.feishu",
+  dingtalk: "st.wd.type.dingtalk",
+  discord: "st.wd.type.discord",
   webhook: "st.wd.type.webhook",
 };
 
@@ -39,7 +42,10 @@ const NOTIFY_URL_PLACEHOLDER: Record<NotifyTargetType, string> = {
   ntfy: "https://ntfy.sh/my-topic",
   bark: "https://api.day.app/your-key",
   wecom: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
-  webhook: "https://example.com/cairn-hook",
+  feishu: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
+  dingtalk: "https://oapi.dingtalk.com/robot/send?access_token=...",
+  discord: "https://discord.com/api/webhooks/...",
+  webhook: "https://example.com/zorvyn-hook",
 };
 
 export function WatchdogCard() {

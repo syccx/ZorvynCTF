@@ -6,6 +6,7 @@ import useSWR from "swr";
 import { useRouter, useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import {
+  Archive,
   ArrowLeft,
   ClipboardList,
   FileUp,
@@ -38,10 +39,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   bulkUpdateCompetitionChallengesStatus,
   fetchChallenges,
+  fetchCompetitionContainers,
   fetchCompetitions,
   type ChallengeStatus,
   type CompetitionSummary,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { STATUS_META } from "@/lib/categories";
 import { useLang } from "@/lib/i18n";
 import {
@@ -99,6 +101,8 @@ function ChallengesView() {
 /* 赛事选择页                                                           */
 /* ------------------------------------------------------------------ */
 
+type HubArchiveFilter = "active" | "archived" | "all";
+
 function CompetitionHub() {
   const { t } = useLang();
   const router = useRouter();
@@ -109,6 +113,37 @@ function CompetitionHub() {
     isLoading,
   } = useSWR("competitions", fetchCompetitions, { refreshInterval: 30000 });
   const [createOpen, setCreateOpen] = React.useState(false);
+  const [archiveFilter, setArchiveFilter] = React.useState<HubArchiveFilter>("active");
+  const [hubQuery, setHubQuery] = React.useState("");
+
+  const counts = React.useMemo(() => {
+    const list = competitions ?? [];
+    let active = 0;
+    let archived = 0;
+    for (const c of list) {
+      if (c.archived_at) archived += 1;
+      else active += 1;
+    }
+    return { active, archived, all: list.length };
+  }, [competitions]);
+
+  const visibleCompetitions = React.useMemo(() => {
+    const keyword = hubQuery.trim().toLowerCase();
+    return (competitions ?? []).filter((c) => {
+      const isArchived = Boolean(c.archived_at);
+      if (archiveFilter === "active" && isArchived) return false;
+      if (archiveFilter === "archived" && !isArchived) return false;
+      if (
+        keyword &&
+        !`${c.name} ${c.id} ${c.notes ?? ""} ${c.flag_prefix ?? ""}`
+          .toLowerCase()
+          .includes(keyword)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [competitions, archiveFilter, hubQuery]);
 
   return (
     <div className="animate-page-enter mx-auto max-w-6xl">
@@ -125,7 +160,57 @@ function CompetitionHub() {
         </Button>
       </div>
 
-      <div className="mt-6">
+      {!competitionsError && !isLoading && competitions && competitions.length > 0 && (
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1 rounded-lg border border-border/50 bg-muted/20 p-1">
+            {(
+              [
+                ["active", t("ch.hub.tab.active"), counts.active],
+                ["archived", t("ch.hub.tab.archived"), counts.archived],
+                ["all", t("ch.hub.tab.all"), counts.all],
+              ] as const
+            ).map(([key, label, count]) => {
+              const selected = archiveFilter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setArchiveFilter(key)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-mono text-xs transition-colors ${
+                    selected
+                      ? "bg-background text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {key === "archived" && <Archive className="size-3" />}
+                  <span>{label}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.2 text-[10.5px] tabular-nums ${
+                      selected
+                        ? "bg-primary/15 text-primary"
+                        : "bg-muted/60 text-muted-foreground/80"
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative w-full sm:w-64">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={hubQuery}
+              onChange={(e) => setHubQuery(e.target.value)}
+              placeholder={t("ch.hub.search")}
+              className="h-8 pl-8 font-mono text-xs"
+            />
+          </div>
+        </div>
+      )}
+
+      <div className="mt-5">
         {competitionsError ? (
           <div className="glass-card rounded-xl p-10 text-center">
             <p className="font-mono text-sm text-destructive">
@@ -138,7 +223,7 @@ function CompetitionHub() {
         ) : isLoading ? (
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
             {[0, 1, 2].map((i) => (
-              <Skeleton key={i} className="h-44 rounded-xl" />
+              <Skeleton key={i} className="h-56 rounded-xl" />
             ))}
           </div>
         ) : !competitions || competitions.length === 0 ? (
@@ -159,9 +244,27 @@ function CompetitionHub() {
               {t("ch.empty.competitions.btn")}
             </Button>
           </div>
+        ) : visibleCompetitions.length === 0 ? (
+          <div className="glass-card rounded-xl p-10 text-center">
+            <Archive className="mx-auto size-9 text-muted-foreground/40" />
+            <p className="mt-3 font-mono text-sm text-muted-foreground">
+              {hubQuery.trim()
+                ? t("ch.hub.empty.search")
+                : archiveFilter === "archived"
+                  ? t("ch.hub.empty.archived")
+                  : t("ch.hub.empty.active")}
+            </p>
+            {!hubQuery.trim() && (
+              <p className="mt-1 text-xs text-muted-foreground/70">
+                {archiveFilter === "archived"
+                  ? t("ch.hub.empty.archived.hint")
+                  : t("ch.hub.empty.active.hint")}
+              </p>
+            )}
+          </div>
         ) : (
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-            {competitions.map((competition) => (
+            {visibleCompetitions.map((competition) => (
               <CompetitionCard
                 key={competition.id}
                 competition={competition}
@@ -202,6 +305,11 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
     () => fetchChallenges(competition.id),
     // SSE 事件驱动即时刷新，轮询只做断线兜底。
     { refreshInterval: 30000 },
+  );
+  const { data: compContainers, mutate: mutateCompContainers } = useSWR(
+    ["comp-containers", competition.id],
+    () => fetchCompetitionContainers(competition.id),
+    { refreshInterval: 15000, revalidateOnFocus: false },
   );
 
   const [wizardOpen, setWizardOpen] = React.useState(false);
@@ -365,42 +473,103 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
         {t("ch.back")}
       </Button>
 
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="font-mono text-lg font-bold">{competition.name}</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {total > 0
-              ? t("ch.subtitle.has", { solved, total })
-              : t("ch.subtitle.empty")}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {solved > 0 && (
+      <div className="gem-card gem-cover mt-2 overflow-hidden rounded-xl p-5">
+        <div
+          aria-hidden
+          className="gem-facet-sheen pointer-events-none absolute inset-0 opacity-75"
+        />
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-0 opacity-[0.04] dark:opacity-[0.055]"
+          style={{
+            backgroundImage:
+              "radial-gradient(circle at 1px 1px, currentColor 1px, transparent 0)",
+            backgroundSize: "18px 18px",
+          }}
+        />
+        <div className="relative flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 flex-1 space-y-2">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span
+                aria-hidden
+                className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-foreground/10 bg-background/80 shadow-xs backdrop-blur-sm dark:border-white/12 dark:bg-white/[0.04]"
+              >
+                <Trophy className="size-4 text-foreground/85" />
+              </span>
+              <h1 className="font-mono text-lg font-bold tracking-tight text-foreground">
+                {competition.name}
+              </h1>
+              {competition.flag_prefix && (
+                <span className="rounded-md border border-border/70 bg-background/65 px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground dark:bg-white/[0.03]">
+                  {competition.flag_prefix}
+                </span>
+              )}
+              {competition.archived_at && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/80 px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  <Archive className="size-2.5" />
+                  {t("ch.hub.archivedBadge")}
+                </span>
+              )}
+            </div>
+            {competition.notes && (
+              <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+                {competition.notes}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-3 pt-0.5">
+              <p className="font-mono text-xs text-muted-foreground">
+                {total > 0
+                  ? t("ch.subtitle.has", { solved, total })
+                  : t("ch.subtitle.empty")}
+              </p>
+              {total > 0 && (
+                <div className="flex items-center gap-2">
+                  <div className="h-1.5 w-28 overflow-hidden rounded-full bg-border/60 dark:bg-white/[0.08]">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${
+                        solved === total
+                          ? "bg-success"
+                          : "bg-foreground/75 dark:bg-zinc-200"
+                      }`}
+                      style={{ width: `${Math.round((solved / total) * 100)}%` }}
+                    />
+                  </div>
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    {Math.round((solved / total) * 100)}%
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {solved > 0 && (
+              <Button
+                variant="outline"
+                onClick={() => void exportSolvedFlags()}
+                title={t("ch.exportFlags")}
+              >
+                <ClipboardList className="size-4" />
+                {t("ch.exportFlags")}
+              </Button>
+            )}
             <Button
               variant="outline"
-              onClick={() => void exportSolvedFlags()}
-              title={t("ch.exportFlags")}
+              onClick={() => setPlatformOpen(true)}
+              title={t("ch.platform.title")}
             >
-              <ClipboardList className="size-4" />
-              {t("ch.exportFlags")}
+              <Plug className="size-4" />
+              {t("ch.platform.title")}
             </Button>
-          )}
-          <Button
-            variant="outline"
-            onClick={() => setPlatformOpen(true)}
-            title={t("ch.platform.title")}
-          >
-            <Plug className="size-4" />
-            {t("ch.platform.title")}
-          </Button>
-          <Button variant="outline" onClick={() => setImportOpen(true)}>
-            <FileUp className="size-4" />
-            {t("ch.btn.import")}
-          </Button>
-          <Button onClick={() => setWizardOpen(true)}>
-            <Plus className="size-4" />
-            {t("ch.btn.newChallenge")}
-          </Button>
+            <Button variant="outline" onClick={() => setImportOpen(true)}>
+              <FileUp className="size-4" />
+              {t("ch.btn.import")}
+            </Button>
+            <Button onClick={() => setWizardOpen(true)}>
+              <Plus className="size-4" />
+              {t("ch.btn.newChallenge")}
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -544,7 +713,11 @@ function ChallengeBoard({ competition }: { competition: CompetitionSummary }) {
                   <ChallengeCard
                     key={challenge.id}
                     challenge={challenge}
-                    onChanged={() => mutateChallenges()}
+                    containerState={compContainers?.by_challenge[challenge.id]}
+                    onChanged={() => {
+                      void mutateChallenges();
+                      setTimeout(() => void mutateCompContainers(), 1200);
+                    }}
                     onOpenLive={(projectId, title) =>
                       setLiveTarget({ projectId, title })
                     }

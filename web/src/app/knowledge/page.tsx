@@ -42,7 +42,7 @@ import {
   fetchTechniqueCards,
   updateTechniqueCard,
   type TechniqueCard,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { KbSearchPanel } from "@/components/knowledge/kb-search-panel";
 import { PayloadLookup } from "@/components/knowledge/payload-lookup";
 

@@ -8,7 +8,7 @@
 ## 内置快捷工具与常用工具链
 - **一键侦察**：`ctf-recon [文件或目录]`（自动按 ELF / 压缩包 / 图像音频 / PCAP 执行 `file`、`checksec`/`readelf`、`zipinfo`/`7z`、`exiftool`、`binwalk`、`tshark` 与敏感字符串提取）。
 - **快速逆向**：`ctf-decompile <binary> [func]`（已装 Headless Ghidra 时自动导出完整 C 伪代码到 `decompiled_<name>.c` 便于 `rg` 审计；否则自动使用 `radare2` 伪 C / `objdump` 回退，支持 `--ghidra` / `--fast`）。
-- **无回显外带（OOB）**：若环境变量设置了 `$CAIRN_OOB_HOST`、`$CAIRN_OOB_HTTP_URL` 或 `$CAIRN_OOB_DNS_DOMAIN`，用于 Blind SSRF/XXE/RCE/XSS 和反弹 Shell 时优先直接使用它们。
+- **无回显外带（OOB）**：若环境变量设置了 `$ZORVYN_OOB_HOST`、`$ZORVYN_OOB_HTTP_URL` 或 `$ZORVYN_OOB_DNS_DOMAIN`，用于 Blind SSRF/XXE/RCE/XSS 和反弹 Shell 时优先直接使用它们。
 - **Web**：`curl`、`httpx`、`requests`、`beautifulsoup4`、`pyjwt`、`sqlmap`、`dirsearch`、`gobuster`、`nikto`、`php`（本地验证 PHP 反序列化 POP 链）、`playwright-cli`（仅在需要真实 JS 渲染/前端加密时使用）。
 - **Crypto / Reverse**：`python3`、`pycryptodome`、`sympy`、`z3`、`gdb`、`radare2`、`objdump`、`readelf`、`patchelf`、`ROPgadget`、`pwntools`、`ltrace`、`strace`。
 - **Misc / 取证 / 编码**：`tshark`、`scapy`、`binwalk`、`exiftool`、`steghide`、`pillow`、`7z`、`xxd`；完整版镜像另含 `zint`（含 JAB Code，参考库 `/home/kali/tools/jabcode`）、`qrencode`、`zbarimg`、`zsteg`。

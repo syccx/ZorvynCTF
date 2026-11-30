@@ -20,11 +20,11 @@ def main() -> int:
         return 2
     query = sys.argv[1].strip()
     limit = sys.argv[2] if len(sys.argv) > 2 else "10"
-    server = os.environ.get("CAIRN_SERVER_URL", "").rstrip("/")
-    project_id = os.environ.get("CAIRN_PROJECT_ID", "").strip()
-    intent_id = os.environ.get("CAIRN_INTENT_ID", "").strip()
+    server = os.environ.get("ZORVYN_SERVER_URL", "").rstrip("/")
+    project_id = os.environ.get("ZORVYN_PROJECT_ID", "").strip()
+    intent_id = os.environ.get("ZORVYN_INTENT_ID", "").strip()
     if not server or not project_id:
-        print("CAIRN_SERVER_URL or CAIRN_PROJECT_ID not set in environment.", file=sys.stderr)
+        print("ZORVYN_SERVER_URL or ZORVYN_PROJECT_ID not set in environment.", file=sys.stderr)
         return 1
 
     params = {"q": query, "limit": limit}
@@ -32,7 +32,7 @@ def main() -> int:
         params["exclude_intent"] = intent_id
     url = f"{server}/projects/{project_id}/traces/search?{urllib.parse.urlencode(params)}"
     req = urllib.request.Request(url)
-    token = os.environ.get("CAIRN_ACCESS_TOKEN", "").strip()
+    token = os.environ.get("ZORVYN_ACCESS_TOKEN", "").strip()
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:

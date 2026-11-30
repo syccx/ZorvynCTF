@@ -20,7 +20,7 @@ const DICT = {
   "nav.traffic": ["流量", "Traffic"],
   "nav.knowledge": ["知识库", "Knowledge"],
   "shell.subtitle": ["autonomous pwn console", "autonomous pwn console"],
-  "shell.fork": ["fork of oritera/Cairn · AGPL-3.0", "fork of oritera/Cairn · AGPL-3.0"],
+  "shell.fork": ["Zorvyn CTF Workbench", "Zorvyn CTF Workbench"],
   "shell.localOnly": ["纯本地运行：数据不出本机", "local only: data never leaves this machine"],
 
   // ---- dashboard ----
@@ -85,6 +85,27 @@ const DICT = {
   ],
   "ch.hub.exportArchiveDone": ["复盘包已导出", "Replay archive exported"],
   "ch.hub.exportArchiveFailed": ["复盘包导出失败", "Replay archive export failed"],
+  "ch.hub.tab.active": ["进行中", "Active"],
+  "ch.hub.tab.archived": ["已归档", "Archived"],
+  "ch.hub.tab.all": ["全部", "All"],
+  "ch.hub.search": ["搜索赛事名称或编号…", "Search competitions…"],
+  "ch.hub.archive": ["归档赛事", "Archive competition"],
+  "ch.hub.unarchive": ["取消归档", "Restore competition"],
+  "ch.hub.archivedBadge": ["已归档", "Archived"],
+  "ch.hub.toast.archived": ["已归档「{name}」", "Archived \"{name}\""],
+  "ch.hub.toast.unarchived": ["已恢复「{name}」", "Restored \"{name}\""],
+  "ch.hub.toast.archiveFailed": ["归档状态更新失败", "Failed to update archive status"],
+  "ch.hub.empty.active": ["暂无进行中的赛事", "No active competitions"],
+  "ch.hub.empty.active.hint": [
+    "新建一场比赛，或切换到「已归档」查看历史赛事",
+    "Create a new competition or switch to Archived to view past ones",
+  ],
+  "ch.hub.empty.archived": ["还没有已归档的赛事", "No archived competitions yet"],
+  "ch.hub.empty.archived.hint": [
+    "点击赛事卡片底部的归档按钮，可将已结束的比赛收纳到这里",
+    "Click the archive button on a competition card to move finished events here",
+  ],
+  "ch.hub.empty.search": ["没有匹配的赛事", "No matching competitions"],
   "ch.back": ["返回赛事", "Back to competitions"],
   "ch.tab.all": ["全部", "All"],
   "ch.deleteCompetition": ["删除这场比赛", "Delete this competition"],
@@ -96,10 +117,10 @@ const DICT = {
   "ch.card.points": ["{n} 分", "{n} pts"],
   "ch.bulk.pause": ["全部暂停", "Pause all"],
   "ch.bulk.resume": ["恢复全部", "Resume all"],
-  "ch.err.server": ["无法连接 cairn-server", "Cannot reach cairn-server"],
+  "ch.err.server": ["无法连接 Zorvyn 服务端", "Cannot reach Zorvyn server"],
   "ch.err.server.hint": [
-    "请确认服务已启动：uv run cairn serve（默认 127.0.0.1:8000）",
-    "Make sure the server is running: uv run cairn serve (default 127.0.0.1:8000)",
+    "请确认 Zorvyn 后端服务已启动（默认 127.0.0.1:8000）",
+    "Make sure the Zorvyn backend server is running (default 127.0.0.1:8000)",
   ],
   "ch.err.load": ["题目列表加载失败", "Failed to load challenges"],
   "ch.empty.competitions": ["还没有比赛", "No competitions yet"],
@@ -136,7 +157,7 @@ const DICT = {
   "ch.toast.paused": ["已暂停", "Paused"],
   "ch.toast.restarted": ["已重开，继续攻坚", "Restarted — keep pushing"],
   "ch.toast.containerCleaned": [
-    "已请求删除容器，调度器将在数秒内回收",
+    "已请求删除解题容器",
     "Container deletion requested — the dispatcher will reclaim it shortly",
   ],
   "ch.toast.deleted": ["已删除题目及其攻击图", "Challenge and its attack graph deleted"],
@@ -239,7 +260,10 @@ const DICT = {
   "cd.flag.dupCorrect": ["正确", "correct"],
   "cd.flag.dupWrong": ["错误", "wrong"],
   "cd.flag.dupPending": ["待验证", "unverified"],
-  "cd.flag.recordedCorrect": ["已标记正确，题目解决", "Marked correct — challenge solved"],
+  "cd.flag.recordedCorrect": [
+    "Flag 已确认正确，正在后台生成 Write-up（解题容器已保留，可随时查看产物或手动清理）",
+    "Flag verified — generating Write-up (container kept for review)",
+  ],
   "cd.flag.recordedWrong": ["已标记错误", "Marked wrong"],
   "cd.flag.recorded": ["已记录", "Recorded"],
   "cd.flag.wpHint": [
@@ -395,10 +419,10 @@ const DICT = {
   "wk.empty": ["还没有配置任何模型", "No models configured"],
   "wk.empty.hint": ["添加第一个模型后，Dispatcher 会自动开始调度任务", "Add a model and the dispatcher starts scheduling automatically"],
   "wk.empty.btn": ["添加第一个模型", "Add the first model"],
-  "wk.err.server": ["无法连接 cairn-server", "Cannot reach cairn-server"],
+  "wk.err.server": ["无法连接 Zorvyn 服务端", "Cannot reach Zorvyn server"],
   "wk.err.server.hint": [
-    "请确认服务已启动：uv run cairn serve（默认 127.0.0.1:8000）",
-    "Make sure the server is running: uv run cairn serve (default 127.0.0.1:8000)",
+    "请确认 Zorvyn 后端服务已启动（默认 127.0.0.1:8000）",
+    "Make sure the Zorvyn backend server is running (default 127.0.0.1:8000)",
   ],
   "wk.concurrency": ["并发 {n} · 优先级 {p}", "concurrency {n} · priority {p}"],
 
@@ -496,8 +520,8 @@ const DICT = {
   "st.saving": ["保存中…", "Saving…"],
   "st.downloadBackup": ["下载数据库备份", "Download database backup"],
   "st.backup.desc": [
-    "全部数据（题目/攻击图/配置）都在单个 SQLite 文件里（compose 用户为 datas/cairn/cairn.db）。做危险操作或比赛结束后下载一份快照。",
-    "All data (challenges / attack graphs / config) lives in one SQLite file (compose users: datas/cairn/cairn.db). Grab a snapshot before risky ops or after the CTF ends.",
+    "全部数据（题目/攻击图/配置）都在单个 SQLite 数据库文件里。做危险操作或比赛结束后建议下载一份快照。",
+    "All data (challenges / attack graphs / config) lives in one SQLite database file. Grab a snapshot before risky ops or after the CTF ends.",
   ],
   "st.maintenance.desc": [
     "当前 {count} 条事件 · 数据库 {size}。agent 输出与调度心跳会让日志持续膨胀（服务每次启动也会自动清理 14 天前的事件）；裁剪只影响活动日志，攻击图、flag、WP 不受影响。",
@@ -509,10 +533,10 @@ const DICT = {
   "st.pruned": ["已清理 {n} 条 {d} 天前的旧事件", "Pruned {n} events older than {d} days"],
   "st.prunedNone": ["没有 {d} 天前的旧事件", "No events older than {d} days"],
   "st.pruneFailed": ["清理失败", "Prune failed"],
-  "st.err.server": ["无法连接 cairn-server", "Cannot reach cairn-server"],
+  "st.err.server": ["无法连接 Zorvyn 服务端", "Cannot reach Zorvyn server"],
   "st.err.server.hint": [
-    "请确认服务已启动：uv run cairn serve（默认 127.0.0.1:8000）",
-    "Make sure the server is running: uv run cairn serve (default 127.0.0.1:8000)",
+    "请确认 Zorvyn 后端服务已启动（默认 127.0.0.1:8000）",
+    "Make sure the Zorvyn backend server is running (default 127.0.0.1:8000)",
   ],
   "st.unit.seconds": ["秒", "s"],
   "st.unit.minutes": ["分钟", "min"],
@@ -528,6 +552,9 @@ const DICT = {
   "st.wd.type.ntfy": ["ntfy", "ntfy"],
   "st.wd.type.bark": ["Bark (iOS)", "Bark (iOS)"],
   "st.wd.type.wecom": ["企业微信", "WeCom bot"],
+  "st.wd.type.feishu": ["飞书机器人", "Feishu bot"],
+  "st.wd.type.dingtalk": ["钉钉机器人", "DingTalk bot"],
+  "st.wd.type.discord": ["Discord", "Discord webhook"],
   "st.wd.type.webhook": ["Webhook", "Webhook"],
   "st.wd.addTarget": ["添加渠道", "Add target"],
   "st.wd.test": ["发送测试", "Send test"],
@@ -642,8 +669,8 @@ const DICT = {
   "st.ct.act.remove": ["remove（删除容器）", "remove (delete container)"],
   "st.ct.act.keep": ["keep（保持运行）", "keep (leave running)"],
   "st.ct.attachmentsDir": [
-    "附件目录（留空 = 默认 ~/.local/share/cairn/attachments）",
-    "Attachments dir (blank = default ~/.local/share/cairn/attachments)",
+    "附件目录（留空 = 使用默认数据目录）",
+    "Attachments dir (blank = default data directory)",
   ],
   "st.ct.attachmentsDir.hint": [
     "每道题的附件会只读挂载到容器 /home/kali/attachments；目录挂载实时生效，题目进行中也能传。",
@@ -857,9 +884,9 @@ const DICT = {
 
   // ---- write-up panel ----
   "wp.title": ["Writeup", "Write-up"],
-  "wp.mode.submit": ["提交版", "Submission"],
-  "wp.mode.rookie": ["新手版", "Beginner"],
-  "wp.mode.both": ["两版", "Both versions"],
+  "wp.mode.submit": ["标准提交", "Standard"],
+  "wp.mode.rookie": ["复盘详版", "Detailed Review"],
+  "wp.mode.both": ["全套导出", "Full Bundle"],
   "wp.viewMode": ["查看版本", "View version"],
   "wp.generationMode": ["生成版本", "Generate version"],
   "wp.exportMode": ["导出版本", "Export version"],
@@ -1090,8 +1117,8 @@ const DICT = {
   "ws.downloadFailed": ["下载工作区文件失败", "Failed to download workspace file"],
   "auth.title": ["访问认证", "Access authentication"],
   "auth.desc": [
-    "当前服务端已开启访问口令保护（CAIRN_ACCESS_TOKEN），请输入口令解锁控制台。",
-    "This server requires an access token (CAIRN_ACCESS_TOKEN). Enter it to unlock the console.",
+    "当前服务端已开启访问口令保护，请输入口令解锁 Zorvyn 控制台。",
+    "This server requires an access token. Enter it to unlock the Zorvyn console.",
   ],
   "auth.placeholder": ["输入访问口令…", "Enter access token…"],
   "auth.submit": ["解锁进入", "Unlock"],
@@ -1115,9 +1142,9 @@ const DICT = {
     "为无回显 SSRF / XXE / RCE / XSS 与反弹 Shell 配置公网可达的接收地址；自动注入容器环境变量并告知 Agent。",
     "Configure reachable OOB endpoints for blind SSRF/XXE/RCE/XSS and reverse shells; auto-injected into worker env & prompts.",
   ],
-  "st.oob.host": ["反弹 / 外带公网地址（CAIRN_OOB_HOST）", "Reachable host / IP (CAIRN_OOB_HOST)"],
-  "st.oob.http": ["HTTP 外带接收地址（CAIRN_OOB_HTTP_URL）", "HTTP OOB URL (CAIRN_OOB_HTTP_URL)"],
-  "st.oob.dns": ["DNSLog 域名（CAIRN_OOB_DNS_DOMAIN）", "DNSLog domain (CAIRN_OOB_DNS_DOMAIN)"],
+  "st.oob.host": ["反弹 / 外带公网地址", "Reachable host / IP"],
+  "st.oob.http": ["HTTP 外带接收地址", "HTTP OOB URL"],
+  "st.oob.dns": ["DNSLog 域名", "DNSLog domain"],
   "wp.distill": ["沉淀技巧卡", "Distill card"],
   "wp.distillDone": ["已沉淀 {n} 张技巧卡到知识库", "Distilled {n} technique card(s) into KB"],
   "wp.distillMerged": ["内容已与现有知识库去重合并（未新增重复卡）", "Merged/deduplicated with existing KB cards (0 new)"],
@@ -1159,7 +1186,7 @@ function translate(key: DictKey, lang: Lang, params?: Params): string {
   return text;
 }
 
-const STORAGE_KEY = "cairn-lang";
+const STORAGE_KEY = "zorvyn-lang";
 
 const LangContext = React.createContext<{
   lang: Lang;

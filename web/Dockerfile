@@ -19,8 +19,8 @@ FROM base AS builder
 COPY --from=deps /web/node_modules ./node_modules
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
-# 构建期占位值，运行期由 CAIRN_SERVER_URL 覆盖（BFF 在请求时读取）
-ENV CAIRN_SERVER_URL=http://cairn-server:8000
+# 构建期占位值，运行期由 ZORVYN_SERVER_URL 覆盖（BFF 在请求时读取）
+ENV ZORVYN_SERVER_URL=http://zorvyn-server:8000
 # Linux 容器内启用 standalone 产物（Windows 本机构建受 symlink 权限限制不开）
 ENV NEXT_STANDALONE=1
 RUN pnpm build
@@ -32,7 +32,7 @@ ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     PORT=3000 \
     HOSTNAME=0.0.0.0 \
-    CAIRN_SERVER_URL=http://cairn-server:8000
+    ZORVYN_SERVER_URL=http://zorvyn-server:8000
 
 RUN addgroup -S nextjs && adduser -S nextjs -G nextjs
 

@@ -6,9 +6,9 @@ import {
   fetchAllFlagCandidates,
   fetchEvents,
   fetchFlagCandidates,
-  type CairnEvent,
+  type ZorvynEvent,
   type ChallengeSummary,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 
 /**
@@ -24,7 +24,7 @@ export function useEventStream(options: {
   challenge_id?: string | null;
   exclude_kind?: string;
   include_kind?: string;
-  onEvent?: (event: CairnEvent) => void;
+  onEvent?: (event: ZorvynEvent) => void;
 }): { connected: boolean } {
   const { enabled = true, project_id, challenge_id, exclude_kind, include_kind } = options;
   const [connected, setConnected] = React.useState(false);
@@ -54,14 +54,14 @@ export function useEventStream(options: {
       if (scopeExclude) search.set("exclude_kind", scopeExclude);
       if (scopeInclude) search.set("include_kind", scopeInclude);
       const query = search.toString();
-      source = new EventSource(`/api/cairn/events/stream${query ? `?${query}` : ""}`);
+      source = new EventSource(`/api/zorvyn/events/stream${query ? `?${query}` : ""}`);
       source.onopen = () => {
         failures = 0;
         setConnected(true);
       };
       source.onmessage = (message) => {
         try {
-          const event = JSON.parse(message.data as string) as CairnEvent;
+          const event = JSON.parse(message.data as string) as ZorvynEvent;
           if (event.id <= lastId) return; // 残余重放按 id 丢弃
           lastId = event.id;
           onEventRef.current?.(event);
@@ -161,7 +161,7 @@ export function useFlagAlerts(challenges: ChallengeSummary[] | undefined) {
             try {
               const notification = new Notification(t("ch.notify.flagTitle", { title: challenge.title }), {
                 body: fresh.map((entry) => entry.flag).join("\n"),
-                tag: `cairn-flag-${challenge.id}`,
+                tag: `zorvyn-flag-${challenge.id}`,
               });
               notification.onclick = () => {
                 window.focus();
@@ -214,7 +214,7 @@ export function useFlagAlerts(challenges: ChallengeSummary[] | undefined) {
   }, [challenges, check]);
 
   const onEvent = React.useCallback(
-    (event: CairnEvent) => {
+    (event: ZorvynEvent) => {
       if (event.kind !== "task.finished" || !event.project_id) return;
       const challenge = byProject.get(event.project_id);
       if (!challenge) return;

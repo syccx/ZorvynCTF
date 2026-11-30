@@ -1,7 +1,7 @@
 ﻿# Desktop launcher entry: stop this checkout, clear stale Next.js output, then use the verified start flow.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$logs = Join-Path $root 'cairn\.runtime-logs'
+$logs = Join-Path $root 'zorvyn\.runtime-logs'
 if (-not (Test-Path -LiteralPath $logs)) {
     New-Item -ItemType Directory -Path $logs -Force | Out-Null
 }
@@ -30,7 +30,7 @@ try {
         Remove-Item -LiteralPath $nextPath -Recurse -Force
     }
 
-    & (Join-Path $PSScriptRoot 'start-cairnctf.ps1')
+    & (Join-Path $PSScriptRoot 'start-zorvynctf.ps1')
     Write-Host '重启完成，三项服务均通过启动检查。' -ForegroundColor Green
 } catch {
     $message = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] restart failed: $($_.Exception.Message)"

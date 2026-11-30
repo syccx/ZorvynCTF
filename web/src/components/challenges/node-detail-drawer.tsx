@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/drawer";
 import type { SelectedEntity } from "@/components/challenges/attack-graph";
 import { IntentProcessTrail } from "@/components/challenges/intent-process-trail";
-import { createHint } from "@/lib/cairn";
+import { createHint } from "@/lib/zorvyn";
 import { clockOf } from "@/lib/events";
 import { useLang } from "@/lib/i18n";
 

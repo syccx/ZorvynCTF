@@ -14,16 +14,16 @@ if errorlevel 1 (
 
 set "ROOT_DIR=%~dp0.."
 
-echo [ZorvynCTF] 启动 cairn-server (http://127.0.0.1:8000)
-start "cairn-server" cmd /k "cd /d ""%ROOT_DIR%\cairn"" && uv run cairn serve --host 127.0.0.1"
+echo [ZorvynCTF] 启动 zorvyn-server (http://127.0.0.1:8000)
+start "zorvyn-server" cmd /k "cd /d ""%ROOT_DIR%\zorvyn"" && uv run zorvyn serve --host 127.0.0.1"
 
-echo [ZorvynCTF] 启动 cairn-web (http://localhost:3000)
-start "cairn-web" cmd /k "cd /d ""%ROOT_DIR%\web"" && pnpm dev"
+echo [ZorvynCTF] 启动 zorvyn-web (http://localhost:3000)
+start "zorvyn-web" cmd /k "cd /d ""%ROOT_DIR%\web"" && pnpm dev"
 
 if /i "%~1"=="--with-dispatcher" (
-  echo [ZorvynCTF] 等待 server 就绪后启动 cairn-dispatcher
+  echo [ZorvynCTF] 等待 server 就绪后启动 zorvyn-dispatcher
   timeout /t 3 /nobreak >nul
-  start "cairn-dispatcher" cmd /k "cd /d ""%ROOT_DIR%\cairn"" && uv run cairn dispatch --server http://127.0.0.1:8000"
+  start "zorvyn-dispatcher" cmd /k "cd /d ""%ROOT_DIR%\zorvyn"" && uv run zorvyn dispatch --server http://127.0.0.1:8000"
 )
 
 echo.

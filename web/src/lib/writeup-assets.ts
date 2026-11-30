@@ -2,7 +2,7 @@
 export function writeupAssetUrl(source: string | undefined, challengeId: string): string | null {
   if (!source) return null;
   const prefix = `/challenges/${encodeURIComponent(challengeId)}/writeup/assets/`;
-  const localPrefix = `/api/cairn${prefix}`;
+  const localPrefix = `/api/zorvyn${prefix}`;
   const prefixes = [localPrefix, prefix, "assets/", "./assets/", "screenshots/", "./screenshots/"];
   const matched = prefixes.find((p) => source.startsWith(p));
   const filename = matched ? source.slice(matched.length) : null;

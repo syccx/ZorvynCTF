@@ -1,5 +1,5 @@
 /**
- * Unified binary download helper via /api/cairn/* BFF proxy.
+ * Unified binary download helper via /api/zorvyn/* BFF proxy.
  * Parses FastAPI error detail on non-2xx responses and extracts UTF-8 filename
  * from Content-Disposition when available.
  */

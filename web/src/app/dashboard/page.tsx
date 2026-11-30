@@ -35,9 +35,9 @@ import {
   fetchStagnantProjects,
   fetchUsageStats,
   fetchWorkersRuntime,
-  type CairnEvent,
+  type ZorvynEvent,
   type ChallengeCategory,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { CATEGORY_META, ALL_CATEGORIES } from "@/lib/categories";
 import {
   clockOf,
@@ -54,6 +54,7 @@ import {
   useDispatcherStatus,
 } from "@/components/dispatcher-status";
 import { LiveProcessSheet } from "@/components/live-process";
+import { AiOverviewCard } from "@/components/dashboard/ai-overview-card";
 import { useEventStream, useFlagAlerts } from "@/lib/use-event-stream";
 
 const EVENT_POLL_MS = 5000;
@@ -178,7 +179,7 @@ export default function DashboardPage() {
   // running-task pairing survives windows larger than one fetch. task.output
   // is the high-volume agent stream — it lives in the detail page's 实时过程
   // drawer, not in the status feed. SSE 推送负责即时性，5s 轮询兜底断线。
-  const eventsRef = React.useRef<CairnEvent[]>([]);
+  const eventsRef = React.useRef<ZorvynEvent[]>([]);
   const [streamLive, setStreamLive] = React.useState(false);
   const { data: events, mutate: mutateEvents } = useSWR(
     "events-cursor",
@@ -570,6 +571,8 @@ export default function DashboardPage() {
           </div>
         )}
       </Card>
+
+      <AiOverviewCard />
 
       <LiveProcessSheet
         projectId={liveTarget?.projectId ?? null}

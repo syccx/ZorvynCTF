@@ -1,4 +1,4 @@
-import type { WorkerType } from "@/lib/cairn";
+import type { WorkerType } from "@/lib/zorvyn";
 import type { DictKey } from "@/lib/i18n";
 
 export interface ProviderPreset {

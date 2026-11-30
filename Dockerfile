@@ -1,11 +1,11 @@
 FROM ghcr.io/astral-sh/uv:python3.13-trixie
 
-COPY ./cairn/pyproject.toml /cairn/pyproject.toml
-COPY ./cairn/uv.lock /cairn/uv.lock
-WORKDIR /cairn
+COPY ./zorvyn/pyproject.toml /zorvyn/pyproject.toml
+COPY ./zorvyn/uv.lock /zorvyn/uv.lock
+WORKDIR /zorvyn
 RUN uv sync --frozen --no-dev --no-install-project -i https://mirrors.aliyun.com/pypi/simple/
 
-COPY ./cairn /cairn
+COPY ./zorvyn /zorvyn
 RUN uv sync --frozen --no-dev -i https://mirrors.aliyun.com/pypi/simple/
 
 ENV TZ=Asia/Shanghai

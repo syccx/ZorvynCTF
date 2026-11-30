@@ -10,7 +10,7 @@ import {
   fetchWorkersRuntime,
   type WorkerConfigOut,
   type WorkerRuntimeStatus,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { WorkerCard } from "@/components/workers/worker-card";
 import { WorkerForm } from "@/components/workers/worker-form";
 import { useLang } from "@/lib/i18n";

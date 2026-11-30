@@ -7,7 +7,7 @@ import { Calendar, Clock, Copy, RefreshCw, ScrollText, Sparkles } from "lucide-r
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { fetchLlmRecords, fetchSystemLogs } from "@/lib/cairn";
+import { fetchLlmRecords, fetchSystemLogs } from "@/lib/zorvyn";
 import { cn } from "@/lib/utils";
 
 const LOG_FILES = [

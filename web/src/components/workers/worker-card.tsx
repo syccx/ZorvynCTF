@@ -25,7 +25,7 @@ import {
   type WorkerConfigOut,
   type WorkerRuntimeStatus,
   type WorkerTestResult,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { PRESET_LABEL_KEYS, inferPreset } from "@/lib/providers";
 import { CATEGORY_META } from "@/lib/categories";
 import { useLang, type DictKey } from "@/lib/i18n";

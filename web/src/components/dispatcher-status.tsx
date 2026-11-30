@@ -5,7 +5,7 @@ import Link from "next/link";
 import useSWR from "swr";
 import { AlertTriangle, Bot, Cpu, Radio } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { fetchDispatcherStatus } from "@/lib/cairn";
+import { fetchDispatcherStatus } from "@/lib/zorvyn";
 import { useLang } from "@/lib/i18n";
 
 /** Poll the dispatcher heartbeat (config-poll based liveness). */
@@ -60,7 +60,7 @@ export function DispatcherBanner({
         <AlertTriangle className="size-4 shrink-0" />
         <span>{t("ds.banner.offline", { n: Math.max(30, status.interval * 4) })}</span>
         <span className="font-mono text-xs text-destructive/70">
-          uv run cairn dispatch --server http://127.0.0.1:8000
+          uv run zorvyn dispatch --server http://127.0.0.1:8000
         </span>
       </div>
     );

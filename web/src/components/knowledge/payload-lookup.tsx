@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { useLang } from "@/lib/i18n";
-import { kbPayload } from "@/lib/cairn";
+import { kbPayload } from "@/lib/zorvyn";
 
 /** 常用漏洞类型别名墙（与 server 端 PAYLOAD_ALIASES 对齐的高频子集）。 */
 const QUICK_PICKS = ["sql", "ssti", "rce", "deser", "ssrf", "xxe", "upload", "jwt", "proto", "xss"];

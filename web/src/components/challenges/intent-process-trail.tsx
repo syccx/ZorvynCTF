@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { Brain, Loader2, Terminal } from "lucide-react";
-import { fetchEvents, type CairnEvent } from "@/lib/cairn";
+import { fetchEvents, type ZorvynEvent } from "@/lib/zorvyn";
 import { clockOf } from "@/lib/events";
 import { useLang } from "@/lib/i18n";
 
@@ -51,7 +51,7 @@ function inWindow(at: string, start: string | null, end: string | null): boolean
   return true;
 }
 
-function toLine(event: CairnEvent): TrailLine | null {
+function toLine(event: ZorvynEvent): TrailLine | null {
   if (event.kind !== "task.output") return null;
   const text = String(event.payload?.text ?? "").trim();
   if (!text) return null;
@@ -78,7 +78,7 @@ export function IntentProcessTrail({ projectId, intentId, windowStart, windowEnd
     setLoading(true);
     (async () => {
       try {
-        const byId = new Map<number, CairnEvent>();
+        const byId = new Map<number, ZorvynEvent>();
         let beforeId: number | undefined = undefined;
         let pages = 0;
         while (pages < MAX_PAGES) {

@@ -1,5 +1,5 @@
-# Cairn server API endpoint.
-server: "http://cairn-server:8000"
+# Zorvyn server API endpoint.
+server: "http://zorvyn-server:8000"
 
 # Shared environment variables merged into every worker.
 common_env:
@@ -20,7 +20,7 @@ runtime:
   # "startup_and_task" checks at dispatcher startup and before every task.
   # "startup_only" checks only at startup. "disabled" skips automatic worker checks.
   worker_healthcheck: "startup_only"
-  # Prompt set loaded from cairn/src/cairn/dispatcher/prompts/.
+  # Prompt set loaded from zorvyn/src/zorvyn/dispatcher/prompts/.
   prompt_group: "default"
 
 tasks:
@@ -42,7 +42,7 @@ tasks:
 
 container:
   # Base worker container. The dispatcher execs agent commands inside one container per project.
-  image: "ghcr.io/oritera/cairn-worker-container:latest"
+  image: "ghcr.io/oritera/zorvyn-worker-container:latest"
   network_mode: "host"
   # "stop" keeps finished containers for inspection; "remove" is cleaner but loses post-run state.
   completed_action: "stop"

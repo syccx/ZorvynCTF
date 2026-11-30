@@ -32,7 +32,7 @@ import {
   type WorkerConfigOut,
   type WorkerUpsert,
   type WorkerType,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { PROVIDER_PRESETS, PRESET_HINT_KEYS, PRESET_LABEL_KEYS, inferPreset, isKnownEnvKey } from "@/lib/providers";
 import { useLang, type DictKey } from "@/lib/i18n";
 

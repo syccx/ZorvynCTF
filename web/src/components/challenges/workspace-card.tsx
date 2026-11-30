@@ -19,7 +19,7 @@ import {
   fetchWorkspacePreview,
   retestChallengeExploit,
   type WorkspacePreviewResponse,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 import { downloadFromApi } from "@/lib/download";
 import { useLang } from "@/lib/i18n";
 
@@ -90,7 +90,7 @@ export function WorkspaceCard({ challengeId }: { challengeId: string }) {
   }, [data, currentDir, fileQuery]);
 
   function inlineUrl(filePath: string): string {
-    return `/api/cairn/challenges/${encodeURIComponent(challengeId)}/workspace/download?path=${encodeURIComponent(filePath)}&inline=1`;
+    return `/api/zorvyn/challenges/${encodeURIComponent(challengeId)}/workspace/download?path=${encodeURIComponent(filePath)}&inline=1`;
   }
 
   async function handleDownload(filePath: string) {
@@ -98,7 +98,7 @@ export function WorkspaceCard({ challengeId }: { challengeId: string }) {
     try {
       const name = filePath.split("/").pop() || "workspace-file";
       await downloadFromApi(
-        `/api/cairn/challenges/${encodeURIComponent(challengeId)}/workspace/download?path=${encodeURIComponent(filePath)}`,
+        `/api/zorvyn/challenges/${encodeURIComponent(challengeId)}/workspace/download?path=${encodeURIComponent(filePath)}`,
         name,
       );
     } catch (err) {
@@ -190,7 +190,7 @@ export function WorkspaceCard({ challengeId }: { challengeId: string }) {
             onClick={async () => {
               try {
                 await downloadFromApi(
-                  `/api/cairn/challenges/${encodeURIComponent(challengeId)}/archive.zip`,
+                  `/api/zorvyn/challenges/${encodeURIComponent(challengeId)}/archive.zip`,
                   `${challengeId}-archive.zip`,
                 );
               } catch (err) {

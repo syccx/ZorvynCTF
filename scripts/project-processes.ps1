@@ -7,13 +7,13 @@
     $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
     $name = [string]$Process.Name
     $commandLine = [string]$Process.CommandLine
-    $cairnPath = Join-Path $rootPath 'cairn'
-    $cairnSrcPath = [IO.Path]::GetFullPath((Join-Path $cairnPath 'src'))
-    $venvPythonPath = [IO.Path]::GetFullPath((Join-Path $cairnPath '.venv\Scripts\python.exe'))
-    $dispatcherPath = [IO.Path]::GetFullPath((Join-Path $cairnPath 'dispatcher-run.cmd'))
+    $zorvynPath = Join-Path $rootPath 'zorvyn'
+    $zorvynSrcPath = [IO.Path]::GetFullPath((Join-Path $zorvynPath 'src'))
+    $venvPythonPath = [IO.Path]::GetFullPath((Join-Path $zorvynPath '.venv\Scripts\python.exe'))
+    $dispatcherPath = [IO.Path]::GetFullPath((Join-Path $zorvynPath 'dispatcher-run.cmd'))
     $webPath = [IO.Path]::GetFullPath((Join-Path $rootPath 'web'))
     $dispatcherPattern = '(?i)' + [regex]::Escape($dispatcherPath) + '(?=$|[\s"''])'
-    $cairnSrcPattern = '(?i)' + [regex]::Escape($cairnSrcPath) + '(?=$|[\\/\s' + [char]34 + [char]39 + '])'
+    $zorvynSrcPattern = '(?i)' + [regex]::Escape($zorvynSrcPath) + '(?=$|[\\/\s' + [char]34 + [char]39 + '])'
     $webPathPattern = '(?i)' + [regex]::Escape($webPath) + '(?=$|[\\/\s' + [char]34 + '])'
     $webPrefixPattern = '(?i)' + [regex]::Escape($webPath.TrimEnd('\') + '\')
 
@@ -28,11 +28,11 @@
     }
     if ($name -ieq 'python.exe') {
         $serverInvocation = $commandLine -match '(?i)uvicorn' -and
-                            $commandLine -match '(?i)cairn\.server\.app:app' -and
+                            $commandLine -match '(?i)zorvyn\.server\.app:app' -and
                             $commandLine -match '(?i)--port\s+8000'
-        $dispatcherInvocation = $commandLine -match '(?i)cairn\.cli' -and
+        $dispatcherInvocation = $commandLine -match '(?i)zorvyn\.cli' -and
                                 $commandLine -match '(?i)dispatch'
-        $hasCheckoutSource = $commandLine -match $cairnSrcPattern
+        $hasCheckoutSource = $commandLine -match $zorvynSrcPattern
         $executablePath = [string]$Process.ExecutablePath
         $isProjectVenvPython = $false
         if ($executablePath) {
@@ -61,14 +61,14 @@
         }
         if ($serverInvocation -and $parentIsVenvPython -and
             $parentCommand -match '(?i)uvicorn' -and
-            $parentCommand -match '(?i)cairn\.server\.app:app' -and
+            $parentCommand -match '(?i)zorvyn\.server\.app:app' -and
             $parentCommand -match '(?i)--port\s+8000') {
             return 'server'
         }
         if ($dispatcherInvocation -and $hasCheckoutSource -and
             $commandLine -match '(?i)sys\.path\.insert' -and
             ($parentIsDispatcherWrapper -or
-             ($parentIsVenvPython -and $parentCommand -match $cairnSrcPattern -and
+             ($parentIsVenvPython -and $parentCommand -match $zorvynSrcPattern -and
               $parentCommand -match '(?i)dispatch'))) {
             return 'dispatcher'
         }

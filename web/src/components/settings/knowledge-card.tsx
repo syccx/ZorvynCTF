@@ -26,7 +26,7 @@ import {
   fetchTechniqueCards,
   updateTechniqueCard,
   type TechniqueCard,
-} from "@/lib/cairn";
+} from "@/lib/zorvyn";
 
 const CARD_CATEGORIES = ["web", "pwn", "crypto", "reverse", "misc", "other"] as const;
 
