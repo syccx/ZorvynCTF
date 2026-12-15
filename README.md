@@ -4,6 +4,12 @@
 
 ---
 
+## 演示视频
+
+https://github.com/user-attachments/assets/1048c9b9-f6dd-4427-bfc2-2d7798cf1d1c
+
+---
+
 ## 核心特性
 
 - **双主题黑宝石 UI**：暗色「黑曜石 / Obsidian Gem」× 亮色「白玉瓷 / Frost Quartz」双主题，支持赛事归档、全称封面卡片、全局快捷键面板（`Ctrl+K`）。
