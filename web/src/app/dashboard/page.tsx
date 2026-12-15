@@ -280,10 +280,14 @@ export default function DashboardPage() {
     return [...stagnantProjectIds].filter((id) => scopedIds.has(id)).length;
   }, [stagnantProjectIds, scoped]);
   const runningTasks = React.useMemo(() => {
-    if (effectiveFilter === "all") return allRunningTasks;
-    const projectIds = new Set(scoped.map((c) => c.project_id).filter(Boolean));
-    return allRunningTasks.filter((task) => projectIds.has(task.project_id ?? ""));
-  }, [allRunningTasks, effectiveFilter, scoped]);
+    // 仅展示当前仍存在且处于运行中状态的题目任务，彻底过滤已删除/已暂停/已结题的幽灵事件。
+    const activeProjectIds = new Set(
+      scoped
+        .filter((c) => c.status === "running" && c.project_id)
+        .map((c) => c.project_id as string),
+    );
+    return allRunningTasks.filter((task) => activeProjectIds.has(task.project_id ?? ""));
+  }, [allRunningTasks, scoped]);
   const projectTitles = React.useMemo(() => {
     const titles = new Map<string, string>();
     for (const challenge of scoped) {

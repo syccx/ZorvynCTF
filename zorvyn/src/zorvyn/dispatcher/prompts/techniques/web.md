@@ -2,14 +2,14 @@
 
 ## 侦察
 - 先看响应头（Server/X-Powered-By/Cookie 属性）和报错页面指纹，判断框架与版本，再查已知 CVE。
-- 目录爆破前先读 robots.txt、源码注释、JS 文件里的接口路径；备份文件 (.bak/.zip/.git/.DS_Store) 优先于大字典。
+- 目录爆破前先读 robots.txt、源码注释、JS 文件里的接口路径（可用 `katana` 爬端点、`arjun` 探隐藏参数）；备份文件 (.bak/.zip/.git/.DS_Store) 优先于大字典，发现 `.git` 泄露直接用已预装的 `git-dumper` 一键还原。
 - 附件源码审计时：先找依赖清单（requirements.txt/package.json）里的旧版本，再定位路由→过滤逻辑→注入点。
 
 ## 常见漏洞路径
 - SQL 注入：报错注入优先于盲注（信息量大）；引号被过滤时试 %27 编码、反斜杠逃逸、order by 挤占列数。
 - SSTI：先 `{{7*7}}` / `${7*7}` / `<%= 7*7 %>` 探测模板引擎，再按引擎对应 payload 升级到 RCE。
 - 文件上传：MIME/后缀/内容三层过滤逐层绕过；.htaccess、user.ini、zip:// phar:// 协议常被忽略。
-- 反序列化：PHP 注意 `phar://` 触发点，容器内已装 `php` CLI，可先本地构造并验证 POP 链输出再打远程；Java 注意常见 gadget 链（同版本依赖）。
+- 反序列化：PHP 注意 `phar://` 触发点，容器内已装 `php` CLI 与 `phpggc`（常见框架 POP 链可直接生成），先本地构造并验证输出再打远程；XSS 探测可用 `dalfox`；Java 注意常见 gadget 链（同版本依赖）。
 - SSRF：优先打内网元数据接口（云环境 169.254.169.254）与 redis/fastcgi 未授权。
 
 ## 业务逻辑题（电商/订单/凭证/工单类）

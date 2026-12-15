@@ -349,6 +349,8 @@ class Competition(BaseModel):
     name: str
     notes: str = ""
     flag_prefix: str = ""
+    auto_writeup: bool = True
+    auto_cleanup_container: bool = True
     archived_at: str | None = None
     created_at: str
 
@@ -357,6 +359,8 @@ class CreateCompetitionRequest(BaseModel):
     name: str
     notes: str = ""
     flag_prefix: str = ""
+    auto_writeup: bool = True
+    auto_cleanup_container: bool = True
 
     @field_validator("name")
     @classmethod
@@ -439,6 +443,8 @@ class UpdateCompetitionRequest(BaseModel):
     name: str | None = None
     notes: str | None = None
     flag_prefix: str | None = None
+    auto_writeup: bool | None = None
+    auto_cleanup_container: bool | None = None
     archived: bool | None = None
 
     @field_validator("name")
@@ -507,7 +513,7 @@ class RestartChallengeRequest(BaseModel):
 class ImportFromPlatformRequest(BaseModel):
     """Pull challenges straight from a CTFd / GZCTF platform into one competition."""
 
-    platform: Literal["ctfd", "gzctf"]
+    platform: Literal["ctfd", "gzctf", "ctfplus"]
     # 留空时回退到该赛事已保存的平台配置；token 掩码哨兵同理。
     base_url: str = ""
     token: str = ""
@@ -525,7 +531,7 @@ class ImportFromPlatformRequest(BaseModel):
         return text
 
 
-PlatformType = Literal["none", "ctfd", "gzctf"]
+PlatformType = Literal["none", "ctfd", "gzctf", "ctfplus"]
 
 # 回显给前端的 token 掩码：保存时原样传回哨兵即表示“未修改”。
 PLATFORM_TOKEN_MASK = "***"

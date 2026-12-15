@@ -2,8 +2,10 @@
 
 ## 附件先行
 - 先跑 `ctf-recon /home/kali/attachments` 核对真实文件头、元数据、嵌套结构与协议分层，扩展名经常撒谎。
-- 图片：exiftool 元数据 → binwalk 嵌入文件 → steghide/zsteg（LSB）→ 长宽高篡改（GIF/PNG 的 IHDR，可用 Python `PIL` 检查像素/通道）。
-- 压缩包：伪加密（ZIP 的加密标志位、RAR 的头部标志）→ 爆破 → 已知明文攻击（crc32 碰撞对短内容）。
+- 图片：exiftool 元数据 → `pngcheck -v` 查 PNG CRC/宽高篡改 → binwalk / `foremost` 雕刻嵌入文件 → steghide/zsteg（LSB）→ 常规二维码直接 `zbarimg` 识别。
+- 压缩包：伪加密（ZIP 的加密标志位、RAR 的头部标志）→ `fcrackzip` 字典/掩码爆破 → 已知明文攻击（crc32 碰撞对短内容）。
+- 内存与磁盘取证：`.raw`/`.vmem` 内存镜像直接用 `vol`（volatility3）；`.img`/`.dd` 磁盘镜像用 `fls`/`icat`（sleuthkit）。
+- 音频隐写：可用 `sox` / `ffmpeg` 转换、倒放或生成频谱图，配合 Python `wave`/FFT 分析。
 - 流量包：用 `tshark -q -z io,phs` 看协议分层，先看 DNS/HTTP 明文，再追 TCP 流（`tshark -q -z follow,tcp,ascii,N`），USB 键盘鼠标流量用 `scapy`/`tshark` 按 HID 8 字节解析。
 
 ## 认证流量与加密卷

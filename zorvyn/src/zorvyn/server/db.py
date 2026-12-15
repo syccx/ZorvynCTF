@@ -160,6 +160,8 @@ CREATE TABLE IF NOT EXISTS competitions (
     name TEXT NOT NULL,
     notes TEXT NOT NULL DEFAULT '',
     flag_prefix TEXT NOT NULL DEFAULT '',
+    auto_writeup INTEGER NOT NULL DEFAULT 1,
+    auto_cleanup_container INTEGER NOT NULL DEFAULT 1,
     archived_at TEXT,
     created_at TEXT NOT NULL
 );
@@ -395,6 +397,8 @@ def _ensure_platform_columns(conn: sqlite3.Connection) -> None:
         ("platform_auto_sync_minutes", "INTEGER NOT NULL DEFAULT 0"),
         ("platform_last_sync_at", "TEXT"),
         ("flag_prefix", "TEXT NOT NULL DEFAULT ''"),
+        ("auto_writeup", "INTEGER NOT NULL DEFAULT 1"),
+        ("auto_cleanup_container", "INTEGER NOT NULL DEFAULT 1"),
         ("archived_at", "TEXT"),
     ):
         if name not in columns:

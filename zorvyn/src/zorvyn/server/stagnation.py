@@ -255,18 +255,12 @@ def enforce_project_budget(
         challenge_id=challenge_id,
         payload=payload,
     )
-    hint_msg = (
-        f"[budget-guard] 该题已触发熔断并自动暂停（"
-        f"累计费用 ${total_cost:.4f}"
-        + (f" / 上限 ${settings.max_cost_usd_per_challenge:.2f}" if settings.max_cost_usd_per_challenge > 0 else "")
-        + f"，累计意图 {intent_count}"
-        + (f" / 上限 {settings.max_intents_per_challenge}" if settings.max_intents_per_challenge > 0 else "")
-        + "）。如需继续，请提高预算上限后手动恢复。"
-    )
-    conn.execute(
-        "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
-        (next_hint_id(conn, project_id), project_id, hint_msg, utcnow()),
-    )
+    # Do NOT insert a [budget-guard] hint into the graph's hints table:
+    # hints are fed verbatim into the LLM's graph.yaml prompt, so a stale
+    # "paused by budget guard" hint causes the reason worker to refuse proposing
+    # intents and spin returning empty `{}` even after the operator resumes the
+    # challenge. The `project.budget_exceeded` event already surfaces the pause
+    # in the UI and notifications.
     LOG.warning("project paused by budget guard project=%s reason=%s cost=%s intents=%s", project_id, reason, total_cost, intent_count)
     return {"project_id": project_id, **payload}
 

@@ -43,15 +43,25 @@ def _normalize_category(raw: str) -> ChallengeCategory:
     lowered = (raw or "").lower()
     for needle, category in (
         ("web", "web"),
+        ("渗透", "web"),
         ("pwn", "pwn"),
+        ("二进制", "pwn"),
         ("crypto", "crypto"),
+        ("密码", "crypto"),
         ("reverse", "reverse"),
+        ("逆向", "reverse"),
+        ("android", "reverse"),
+        ("mobile", "reverse"),
+        ("移动", "reverse"),
+        ("apk", "reverse"),
         ("forensic", "misc"),
+        ("取证", "misc"),
+        ("隐写", "misc"),
+        ("杂项", "misc"),
         ("misc", "misc"),
+        ("osint", "misc"),
         ("ppc", "misc"),
         ("blockchain", "other"),
-        ("osint", "other"),
-        ("mobile", "reverse"),
     ):
         if needle in lowered:
             return category
@@ -109,6 +119,39 @@ def _draft_from_gzctf(base_url: str, headers: dict[str, str], entry: dict) -> di
     }
 
 
+def _draft_from_ctfplus(entry: dict) -> dict:
+    title = str(entry.get("name") or entry.get("title") or entry.get("id") or "Untitled").strip()
+    category = _normalize_category(str(entry.get("category") or ""))
+    desc = _strip_html(str(entry.get("description") or ""))
+    kind = str(entry.get("kind") or "").strip().lower()
+    tags = [str(t) for t in (entry.get("tags") or []) if t]
+    meta_parts = []
+    if kind:
+        meta_parts.append(f"类型: {kind}")
+    if tags:
+        meta_parts.append(f"标签: {', '.join(tags)}")
+    if meta_parts:
+        desc = f"[{' | '.join(meta_parts)}]\n{desc}" if desc else f"[{' | '.join(meta_parts)}]"
+    # 等权二元制刷分策略：静态题不占 3 个动态靶机槽位，优先安排高优先级。
+    priority = 8 if kind == "static" else 4
+    ctfplus_attachments = [
+        {"id": str(a.get("id") or ""), "name": str(a.get("name") or "attachment.bin")}
+        for a in (entry.get("attachments") or [])
+        if isinstance(a, dict) and a.get("id")
+    ]
+    return {
+        "title": title,
+        "category": category,
+        "points": 100,
+        "priority": priority,
+        "description": desc,
+        "env_url": "",
+        "files": [],
+        "ctfplus_attachments": ctfplus_attachments,
+        "hints": [],
+    }
+
+
 def _list_entries(base_url: str, headers: dict[str, str], platform: str) -> list[dict]:
     if platform == "gzctf":
         resp = requests.get(f"{base_url}/api/v1/challenges", headers=headers, timeout=_TIMEOUT)
@@ -156,7 +199,7 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
 
     # base_url/token 留空（或 token 原样传回掩码）时回退到赛事已保存的平台绑定。
     base_url = body.base_url.strip().rstrip("/") or competition["platform_url"] or ""
-    if base_url and not base_url.startswith(("http://", "https://")):
+    if body.platform != "ctfplus" and base_url and not base_url.startswith(("http://", "https://")):
         raise HTTPException(422, "base_url 必须以 http:// 或 https:// 开头")
     if not base_url:
         raise HTTPException(422, "缺少平台地址：请先在赛事设置里绑定平台或填写地址")
@@ -167,7 +210,13 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
         token = competition["platform_token"] or ""
     headers = _headers(body.platform, token)
     try:
-        entries = _list_entries(base_url, headers, body.platform)
+        if body.platform == "ctfplus":
+            from zorvyn.server import ctfplus
+
+            pages = max(1, (body.limit + 99) // 100)
+            entries = ctfplus.list_challenges(base_url, token, max_pages=pages)
+        else:
+            entries = _list_entries(base_url, headers, body.platform)
     except requests.RequestException as exc:
         raise HTTPException(502, f"平台不可达：{exc}") from exc
     except RuntimeError as exc:
@@ -218,7 +267,9 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
             if body.update_existing:
                 try:
                     draft = (
-                        _draft_from_gzctf(base_url, headers, entry)
+                        _draft_from_ctfplus(entry)
+                        if body.platform == "ctfplus"
+                        else _draft_from_gzctf(base_url, headers, entry)
                         if body.platform == "gzctf"
                         else _draft_from_ctfd(base_url, headers, entry)
                     )
@@ -260,7 +311,9 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
                 continue
 
         try:
-            if body.platform == "gzctf":
+            if body.platform == "ctfplus":
+                draft = _draft_from_ctfplus(entry)
+            elif body.platform == "gzctf":
                 draft = _draft_from_gzctf(base_url, headers, entry)
             else:
                 draft = _draft_from_ctfd(base_url, headers, entry)
@@ -274,6 +327,7 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
                     title=draft["title"][:120],
                     category=draft["category"],
                     points=draft["points"],
+                    priority=int(draft.get("priority", 0)),
                     description=draft["description"],
                     initial_status="stopped" if body.start_paused else "active",
                 )
@@ -282,13 +336,50 @@ def import_from_platform(competition_id: str, body: ImportFromPlatformRequest):
             errors.append({"title": draft["title"], "detail": f"建题失败：{exc}"})
             continue
 
-        # 记住平台远端 id（CTFd 数字 / GZCTF GUID），flag 验证正确后回传要用。
+        # 记住平台远端 id（CTFd 数字 / GZCTF GUID / CTF+ challengeId），flag 验证正确后回传要用。
         if remote_id:
             with get_conn() as conn:
                 conn.execute(
                     "UPDATE challenges SET platform_remote_id = ? WHERE id = ?",
                     (remote_id, summary.id),
                 )
+
+        # CTF+ 附件通过官方 CLI 下载到题目附件目录，并注入挂载提示。
+        if body.platform == "ctfplus" and remote_id and summary.project_id:
+            ctfplus_atts = draft.get("ctfplus_attachments") or []
+            if ctfplus_atts:
+                from zorvyn.server import ctfplus
+
+                att_dir = db.attachments_dir_for(summary.project_id)
+                att_dir.mkdir(parents=True, exist_ok=True)
+                downloaded_names: list[str] = []
+                for att in ctfplus_atts:
+                    safe_name = sanitize_filename(att["name"])
+                    target_path = att_dir / safe_name
+                    try:
+                        dl = ctfplus.download_attachment(
+                            base_url, token, remote_id, att["id"], target_path
+                        )
+                        size = int(dl.get("bytes") or (target_path.stat().st_size if target_path.exists() else 0))
+                        import hashlib
+
+                        sha256 = hashlib.sha256(target_path.read_bytes()).hexdigest() if target_path.exists() else ""
+                        with get_conn() as conn:
+                            att_id = next_attachment_id(conn)
+                            conn.execute(
+                                """
+                                INSERT INTO challenge_attachments
+                                    (id, challenge_id, project_id, filename, size, sha256, created_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (att_id, summary.id, summary.project_id, safe_name, size, sha256, utcnow()),
+                            )
+                        downloaded_names.append(safe_name)
+                        attachment_count += 1
+                    except Exception as exc:  # noqa: BLE001
+                        LOG.warning("ctfplus attachment download failed challenge=%s att=%s: %s", summary.id, att["id"], exc)
+                if downloaded_names:
+                    _inject_system_hint(summary.project_id, _mount_hint_text(downloaded_names, summary.project_id))
         new_record = {
             "id": summary.id,
             "title": summary.title,
@@ -387,7 +478,7 @@ def run_scheduled_platform_syncs() -> list[dict]:
             """
             SELECT id, name, platform_type, platform_url, platform_auto_sync_minutes, platform_last_sync_at
             FROM competitions
-            WHERE platform_type IN ('ctfd', 'gzctf')
+            WHERE platform_type IN ('ctfd', 'gzctf', 'ctfplus')
               AND platform_url != ''
               AND platform_auto_sync_minutes > 0
             """

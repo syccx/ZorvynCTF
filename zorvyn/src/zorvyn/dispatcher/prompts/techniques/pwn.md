@@ -5,10 +5,10 @@
 - 有源码先读源码；无源码用 `ctf-decompile <bin> main` 定位 main→菜单函数，找 read/strcpy/printf 的边界；动态调偏移直接用 `gdb`（已配 GEF 时可用 `pattern` / `vmmap` / `heap`）。
 
 ## 手法选择
-- 栈题：先算偏移（cyclic 模式），再按保护选 ret2libc / ret2csu / ROP；泄露 libc 用已给的 libc 版本算偏移，别猜。
+- 栈题：先算偏移（cyclic 模式），再按保护选 ret2libc / ret2csu / ROP；泄露 libc 后用已预装的 `one_gadget` 查一键 gadget、用 `patchelf` 替换本地 libc/ld 调试，别猜。
 - 堆题：glibc 2.27/2.31/2.35 的 tcache 行为差异巨大，先确认版本再选 tcache poisoning / fastbin attack / house-of-*。
 - 格式化字符串：先确定可写点与偏移（%N$p 枚举），%n 写入优先打返回地址/GOT。
-- shellcode：NX 开着就别想 shellcode，想 ROP；沙箱题先读 seccomp 规则再选 orw。
+- shellcode：NX 开着就别想 shellcode，想 ROP；沙箱题先用 `seccomp-tools dump ./bin` 读 seccomp 规则再选 orw。
 
 ## 常见坑
 - 本地能打通远程打不通：先检查 libc 版本差异、环境变量对栈布局的影响；远程偏移用本地核心文件验证过的才是真的。

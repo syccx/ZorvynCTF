@@ -27,3 +27,8 @@ out/
 Thumbs.db
 datas/
 dispatch.yaml
+
+# Local downloaded CLI binaries (e.g. ctfpc9n-cli.exe)
+zorvyn/bin/
+
+~$*.docx

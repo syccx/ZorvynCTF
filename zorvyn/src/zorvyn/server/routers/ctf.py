@@ -121,8 +121,8 @@ def test_platform_connection(competition_id: str, body: PlatformTestRequest | No
     token = body.token if body is not None and body.token else ""
     if token in ("", PLATFORM_TOKEN_MASK):
         token = row["platform_token"] or ""
-    if platform not in ("ctfd", "gzctf"):
-        raise HTTPException(409, "请先选择 CTFd 或 GZCTF 平台类型")
+    if platform not in ("ctfd", "gzctf", "ctfplus"):
+        raise HTTPException(409, "请先选择 CTFd、GZCTF 或 CTF+ 平台类型")
     return test_connection(platform, base_url, token)
 
 
@@ -130,7 +130,7 @@ def test_platform_connection(competition_id: str, body: PlatformTestRequest | No
 def update_platform_config(competition_id: str, body: PlatformConfigRequest):
     if body.platform != "none":
         base_url = body.base_url.strip().rstrip("/")
-        if not base_url.startswith(("http://", "https://")):
+        if body.platform != "ctfplus" and not base_url.startswith(("http://", "https://")):
             raise HTTPException(422, "base_url 必须以 http:// 或 https:// 开头")
     else:
         base_url = ""
@@ -187,6 +187,8 @@ def list_competitions():
                 name=row["name"],
                 notes=row["notes"],
                 flag_prefix=row["flag_prefix"] if "flag_prefix" in row.keys() else "",
+                auto_writeup=bool(row["auto_writeup"]) if "auto_writeup" in row.keys() else True,
+                auto_cleanup_container=bool(row["auto_cleanup_container"]) if "auto_cleanup_container" in row.keys() else True,
                 archived_at=row["archived_at"] if "archived_at" in row.keys() else None,
                 created_at=row["created_at"],
                 challenge_count=row["challenge_count"],
@@ -203,8 +205,16 @@ def create_competition(body: CreateCompetitionRequest):
         now = utcnow()
         flag_prefix = body.flag_prefix.strip()
         conn.execute(
-            "INSERT INTO competitions (id, name, notes, flag_prefix, created_at) VALUES (?, ?, ?, ?, ?)",
-            (competition_id, body.name, body.notes, flag_prefix, now),
+            "INSERT INTO competitions (id, name, notes, flag_prefix, auto_writeup, auto_cleanup_container, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                competition_id,
+                body.name,
+                body.notes,
+                flag_prefix,
+                1 if body.auto_writeup else 0,
+                1 if body.auto_cleanup_container else 0,
+                now,
+            ),
         )
         record_event(
             conn,
@@ -216,6 +226,8 @@ def create_competition(body: CreateCompetitionRequest):
             name=body.name,
             notes=body.notes,
             flag_prefix=flag_prefix,
+            auto_writeup=body.auto_writeup,
+            auto_cleanup_container=body.auto_cleanup_container,
             created_at=now,
         )
 
@@ -234,6 +246,12 @@ def update_competition(competition_id: str, body: UpdateCompetitionRequest):
             if body.flag_prefix is not None
             else (row["flag_prefix"] if "flag_prefix" in row.keys() else "")
         )
+        current_auto_wp = bool(row["auto_writeup"]) if "auto_writeup" in row.keys() else True
+        current_auto_clean = bool(row["auto_cleanup_container"]) if "auto_cleanup_container" in row.keys() else True
+        auto_writeup = body.auto_writeup if body.auto_writeup is not None else current_auto_wp
+        auto_cleanup_container = (
+            body.auto_cleanup_container if body.auto_cleanup_container is not None else current_auto_clean
+        )
         current_archived_at = row["archived_at"] if "archived_at" in row.keys() else None
         if body.archived is True:
             archived_at = current_archived_at or utcnow()
@@ -242,8 +260,16 @@ def update_competition(competition_id: str, body: UpdateCompetitionRequest):
         else:
             archived_at = current_archived_at
         conn.execute(
-            "UPDATE competitions SET name = ?, notes = ?, flag_prefix = ?, archived_at = ? WHERE id = ?",
-            (name, notes, flag_prefix, archived_at, competition_id),
+            "UPDATE competitions SET name = ?, notes = ?, flag_prefix = ?, auto_writeup = ?, auto_cleanup_container = ?, archived_at = ? WHERE id = ?",
+            (
+                name,
+                notes,
+                flag_prefix,
+                1 if auto_writeup else 0,
+                1 if auto_cleanup_container else 0,
+                archived_at,
+                competition_id,
+            ),
         )
         record_event(
             conn,
@@ -940,16 +966,46 @@ def _record_flag_and_apply_side_effects(
                     challenge_id,
                     flag,
                 )
-    # 自动生成攻略：flag 确认后后台起草 WP，前端轮询 /writeup 展示。
-    if result == "correct":
-        try:
-            from zorvyn.server import writeup as writeup_service
+    # 赛事级规则：是否自动生成 WP、是否解题后自动清理容器。
+    auto_wp_enabled = True
+    auto_clean_enabled = True
+    with get_conn() as conn_rules:
+        rule_row = conn_rules.execute(
+            """
+            SELECT comp.auto_writeup, comp.auto_cleanup_container
+            FROM challenges ch
+            JOIN competitions comp ON comp.id = ch.competition_id
+            WHERE ch.id = ?
+            """,
+            (challenge_id,),
+        ).fetchone()
+        if rule_row is not None:
+            auto_wp_enabled = bool(rule_row["auto_writeup"])
+            auto_clean_enabled = bool(rule_row["auto_cleanup_container"])
 
-            writeup_service.start_generation(challenge_id)
-        except Exception:  # noqa: BLE001 — must never break flag recording
-            LOG.exception("failed to queue auto writeup for %s", challenge_id)
+    # 自动生成攻略：仅在赛事开启 auto_writeup 时触发。
+    if result == "correct":
+        if auto_wp_enabled:
+            try:
+                from zorvyn.server import writeup as writeup_service
+
+                writeup_service.start_generation(challenge_id)
+            except Exception:  # noqa: BLE001 — must never break flag recording
+                LOG.exception("failed to queue auto writeup for %s", challenge_id)
+        if auto_clean_enabled and project_id is not None:
+            with get_conn() as conn_clean:
+                record_event(
+                    conn_clean,
+                    "container.cleanup_requested",
+                    project_id=project_id,
+                    challenge_id=challenge_id,
+                    payload={"reason": "solved_auto_cleanup"},
+                )
         if trigger_auto_submit:
             background_tasks.add_task(_maybe_auto_submit, challenge_id, flag)
+    elif result == "pending" and trigger_auto_submit:
+        # 评测平台模式：agent 提交候选 flag 时也自动回传验证，通过即结题换下一题。
+        background_tasks.add_task(_maybe_auto_submit, challenge_id, flag)
     return ChallengeFlag(**dict(flag_row))
 
 
@@ -1004,7 +1060,7 @@ def _maybe_auto_submit(challenge_id: str, flag: str) -> None:
             remote_id = ch["platform_remote_id"]
             project_id = ch["project_id"]
             title = ch["title"]
-        if platform not in ("ctfd", "gzctf") or not auto:
+        if platform not in ("ctfd", "gzctf", "ctfplus") or not auto:
             return
         result = submit_flag(platform, base_url, token, remote_id, flag)
         with get_conn() as conn:
@@ -1022,6 +1078,37 @@ def _maybe_auto_submit(challenge_id: str, flag: str) -> None:
                     "auto": True,
                 },
             )
+            if result["ok"]:
+                now = utcnow()
+                conn.execute(
+                    "UPDATE challenges SET solved_at = COALESCE(solved_at, ?), updated_at = ? WHERE id = ?",
+                    (now, now, challenge_id),
+                )
+                conn.execute(
+                    "UPDATE challenge_flags SET result = 'correct' WHERE challenge_id = ? AND flag = ? AND result = 'pending'",
+                    (challenge_id, flag),
+                )
+                if project_id is not None:
+                    conn.execute(
+                        "UPDATE projects SET status = 'completed' WHERE id = ? AND status != 'completed'",
+                        (project_id,),
+                    )
+                    conn.execute(
+                        "UPDATE intents SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
+                        (project_id,),
+                    )
+                    comp_rule = conn.execute(
+                        "SELECT auto_cleanup_container FROM competitions WHERE id = ?",
+                        (ch["competition_id"],),
+                    ).fetchone()
+                    if comp_rule is None or bool(comp_rule["auto_cleanup_container"]):
+                        record_event(
+                            conn,
+                            "container.cleanup_requested",
+                            project_id=project_id,
+                            challenge_id=challenge_id,
+                            payload={"reason": "platform_accepted_auto_cleanup"},
+                        )
     except Exception as exc:  # noqa: BLE001 — 回传失败绝不阻断 flag 记录
         LOG.warning("auto submit to platform failed for %s: %s", challenge_id, exc)
         try:
@@ -1072,7 +1159,7 @@ def submit_flag_to_platform(
             flag = latest["flag"] if latest is not None else ""
         if not flag:
             raise HTTPException(409, "没有可回传的 flag：输入框填一个，或先在本地验证一条")
-    if platform not in ("ctfd", "gzctf"):
+    if platform not in ("ctfd", "gzctf", "ctfplus"):
         raise HTTPException(409, "该赛事未绑定 CTFd/GZCTF 平台")
     if remote_id is None:
         raise HTTPException(409, "该题没有平台远端 id（仅支持平台导入的题目）")
@@ -1132,6 +1219,253 @@ def submit_flag_to_platform(
 
 
 # ------------------------------------------------------------------ flag 捕获
+
+
+_CODE_PREFIX_RE = re.compile(r"^(?:do|for|if|while|else|try|catch|switch|function|return)\{", re.I)
+
+
+def _is_plausible_flag(flag: str) -> bool:
+    """过滤明显的代码块（如 do{...}）或截断占位符（...），避免自动提交浪费次数。"""
+    s = (flag or "").strip()
+    if not s or len(s) < 6 or len(s) > 128:
+        return False
+    if any(ch in s for ch in ("\n", "\r", ";", "...")):
+        return False
+    if _CODE_PREFIX_RE.match(s):
+        return False
+    return True
+
+
+def sweep_auto_submit_candidates() -> int:
+    """扫描所有开启自动回传的未解题目，发现 Agent 新产出的候选 Flag 立即自动提交判题。
+
+    通过则立刻结题（project -> completed，释放算力换下一题）并按赛事规则清理容器/生成 WP；
+    失败则记为 wrong 防止重复提交。返回本次尝试提交的数量。
+    """
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT ch.id AS challenge_id,
+                   ch.competition_id,
+                   ch.project_id,
+                   ch.platform_remote_id,
+                   ch.title,
+                   ch.updated_at,
+                   comp.platform_type,
+                   comp.platform_url,
+                   comp.platform_token,
+                   comp.flag_prefix,
+                   comp.auto_writeup,
+                   comp.auto_cleanup_container
+            FROM challenges ch
+            JOIN competitions comp ON comp.id = ch.competition_id
+            WHERE ch.solved_at IS NULL
+              AND ch.platform_remote_id IS NOT NULL
+              AND comp.platform_type IN ('ctfd', 'gzctf', 'ctfplus')
+              AND comp.platform_auto_submit = 1
+            """
+        ).fetchall()
+        tasks: list[tuple[dict, list[str]]] = []
+        for row in rows:
+            cands = _scan_challenge_flag_candidates(
+                conn,
+                row["challenge_id"],
+                row["project_id"],
+                row["updated_at"],
+                row["flag_prefix"] or "",
+            )
+            valid_flags = [c["flag"] for c in cands if _is_plausible_flag(c["flag"])]
+            if valid_flags:
+                tasks.append((dict(row), valid_flags))
+
+    submitted = 0
+    for ch, flags in tasks:
+        cid = ch["challenge_id"]
+        pid = ch["project_id"]
+        for flag in flags:
+            submitted += 1
+            try:
+                res = submit_flag(
+                    ch["platform_type"],
+                    ch["platform_url"],
+                    ch["platform_token"],
+                    ch["platform_remote_id"],
+                    flag,
+                )
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("auto-submit sweep failed for %s: %s", cid, exc)
+                continue
+
+            ok = bool(res.get("ok"))
+            now = utcnow()
+            with get_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO challenge_flags (challenge_id, flag, result, source, note, created_at)
+                    VALUES (?, ?, ?, 'auto_agent', ?, ?)
+                    """,
+                    (cid, flag, "correct" if ok else "wrong", str(res.get("detail") or ""), now),
+                )
+                record_event(
+                    conn,
+                    "platform.submitted",
+                    project_id=pid,
+                    challenge_id=cid,
+                    payload={
+                        "platform": ch["platform_type"],
+                        "ok": ok,
+                        "status": res.get("status", ""),
+                        "flag": flag,
+                        "title": ch["title"],
+                        "auto": True,
+                    },
+                )
+                if ok:
+                    conn.execute(
+                        "UPDATE challenges SET solved_at = COALESCE(solved_at, ?), updated_at = ? WHERE id = ?",
+                        (now, now, cid),
+                    )
+                    if pid is not None:
+                        conn.execute(
+                            "UPDATE projects SET status = 'completed' WHERE id = ? AND status != 'completed'",
+                            (pid,),
+                        )
+                        conn.execute(
+                            "UPDATE intents SET worker = NULL WHERE project_id = ? AND concluded_at IS NULL",
+                            (pid,),
+                        )
+                        if bool(ch.get("auto_cleanup_container", 1)):
+                            record_event(
+                                conn,
+                                "container.cleanup_requested",
+                                project_id=pid,
+                                challenge_id=cid,
+                                payload={"reason": "auto_submit_accepted"},
+                            )
+            if ok:
+                if bool(ch.get("auto_writeup", 1)):
+                    try:
+                        from zorvyn.server import writeup as writeup_service
+
+                        writeup_service.start_generation(cid)
+                    except Exception:  # noqa: BLE001
+                        LOG.exception("failed to queue auto writeup for %s", cid)
+                break
+    return submitted
+
+
+def sweep_ctfplus_runtimes(max_concurrent: int = 3) -> None:
+    """管理 CTF+ 动态靶机生命周期：
+    1. 已解出或已暂停但仍占着 env_url 的动态题 -> 自动 stop_runtime 释放名额；
+    2. 正在运行且缺少 env_url 的动态题 -> 在并发 <= max_concurrent(3) 内自动 start_runtime 并注入 endpoints 提示。
+    """
+    from zorvyn.server import ctfplus
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT ch.id AS challenge_id,
+                   ch.project_id,
+                   ch.platform_remote_id,
+                   ch.env_url,
+                   ch.description,
+                   ch.solved_at,
+                   p.status AS project_status,
+                   comp.platform_url,
+                   comp.platform_token
+            FROM challenges ch
+            JOIN competitions comp ON comp.id = ch.competition_id
+            LEFT JOIN projects p ON p.id = ch.project_id
+            WHERE comp.platform_type = 'ctfplus'
+              AND ch.platform_remote_id IS NOT NULL
+              AND (ch.description LIKE '%类型: dynamic%' OR ch.env_url != '')
+            """
+        ).fetchall()
+
+    items = [dict(r) for r in rows]
+    # 若该赛事的所有静态题已全部解完/暂停，自动恢复暂停中的动态题继续冲榜。
+    with get_conn() as conn:
+        comps_with_dynamic = {
+            r["competition_id"]
+            for r in conn.execute(
+                """
+                SELECT DISTINCT ch.competition_id
+                FROM challenges ch
+                JOIN competitions comp ON comp.id = ch.competition_id
+                WHERE comp.platform_type = 'ctfplus'
+                  AND ch.solved_at IS NULL
+                  AND ch.description LIKE '%类型: dynamic%'
+                """
+            ).fetchall()
+        }
+        for comp_id in comps_with_dynamic:
+            active_static = conn.execute(
+                """
+                SELECT COUNT(*) FROM challenges ch
+                JOIN projects p ON p.id = ch.project_id
+                WHERE ch.competition_id = ?
+                  AND ch.solved_at IS NULL
+                  AND p.status = 'active'
+                  AND ch.description NOT LIKE '%类型: dynamic%'
+                """,
+                (comp_id,),
+            ).fetchone()[0]
+            if active_static == 0:
+                conn.execute(
+                    """
+                    UPDATE projects SET status = 'active'
+                    WHERE status = 'stopped'
+                      AND id IN (
+                          SELECT project_id FROM challenges
+                          WHERE competition_id = ?
+                            AND solved_at IS NULL
+                            AND description LIKE '%类型: dynamic%'
+                            AND project_id IS NOT NULL
+                      )
+                    """,
+                    (comp_id,),
+                )
+
+    # 1. 先释放已结题或已暂停的动态靶机
+    for item in items:
+        if item["env_url"] and (item["solved_at"] is not None or item["project_status"] != "active"):
+            try:
+                ctfplus.stop_runtime(item["platform_url"], item["platform_token"], item["platform_remote_id"])
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("ctfplus stop_runtime failed for %s: %s", item["challenge_id"], exc)
+            with get_conn() as conn:
+                conn.execute("UPDATE challenges SET env_url = '' WHERE id = ?", (item["challenge_id"],))
+            item["env_url"] = ""
+
+    # 2. 统计当前占用的活跃动态靶机数，在 <= 3 上限内为 active 动态题自动起靶
+    active_used = sum(
+        1 for it in items if it["env_url"] and it["solved_at"] is None and it["project_status"] == "active"
+    )
+    for item in items:
+        if active_used >= max_concurrent:
+            break
+        if item["solved_at"] is not None or item["project_status"] != "active" or item["env_url"]:
+            continue
+        try:
+            rt = ctfplus.start_runtime(item["platform_url"], item["platform_token"], item["platform_remote_id"])
+            ep_str = ctfplus.format_endpoints(rt)
+            if not ep_str:
+                continue
+            now = utcnow()
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE challenges SET env_url = ?, updated_at = ? WHERE id = ?",
+                    (ep_str, now, item["challenge_id"]),
+                )
+                if item["project_id"]:
+                    hid = next_hint_id(conn, item["project_id"])
+                    conn.execute(
+                        "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (?, ?, ?, 'system', ?)",
+                        (hid, item["project_id"], f"CTF+ 动态靶机已就绪，端点列表：{ep_str}", now),
+                    )
+            active_used += 1
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("ctfplus start_runtime failed for %s: %s", item["challenge_id"], exc)
 
 
 def _scan_challenge_flag_candidates(

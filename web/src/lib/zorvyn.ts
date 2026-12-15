@@ -328,6 +328,8 @@ export interface Competition {
   name: string;
   notes: string;
   flag_prefix?: string;
+  auto_writeup?: boolean;
+  auto_cleanup_container?: boolean;
   archived_at?: string | null;
   created_at: string;
 }
@@ -389,12 +391,25 @@ export interface ChallengeFlag {
 export const fetchCompetitions = () =>
   request<CompetitionSummary[]>("/competitions");
 
-export const createCompetition = (body: { name: string; notes?: string; flag_prefix?: string }) =>
+export const createCompetition = (body: {
+  name: string;
+  notes?: string;
+  flag_prefix?: string;
+  auto_writeup?: boolean;
+  auto_cleanup_container?: boolean;
+}) =>
   request<Competition>("/competitions", { method: "POST", body: JSON.stringify(body) });
 
 export const updateCompetition = (
   id: string,
-  body: { name?: string; notes?: string; flag_prefix?: string; archived?: boolean },
+  body: {
+    name?: string;
+    notes?: string;
+    flag_prefix?: string;
+    auto_writeup?: boolean;
+    auto_cleanup_container?: boolean;
+    archived?: boolean;
+  },
 ) =>
   request<Competition>(`/competitions/${id}`, {
     method: "PUT",
@@ -832,7 +847,7 @@ export const importFromPlatform = (competitionId: string, body: ImportFromPlatfo
 
 // ---------------------------------------------------------------- 平台绑定与回传
 
-export type PlatformType = "none" | "ctfd" | "gzctf";
+export type PlatformType = "none" | "ctfd" | "gzctf" | "ctfplus";
 
 export interface PlatformConfigView {
   platform: PlatformType;

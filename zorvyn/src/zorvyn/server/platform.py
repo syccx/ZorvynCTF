@@ -26,6 +26,10 @@ def test_connection(platform: str, base_url: str, token: str) -> dict:
     GZCTF 各版本令牌形态不一（个人令牌原串 / base64(user:pass) 的 Basic），
     依次探测并报告哪一种认证被接受；CTFd 只有一种 Token 头。
     """
+    if platform == "ctfplus":
+        from zorvyn.server import ctfplus
+
+        return ctfplus.test_connection(base_url, token)
     if not base_url:
         return {"ok": False, "detail": "缺少平台地址"}
     attempts: list[tuple[str, dict[str, str]]]
@@ -73,6 +77,10 @@ def submit_flag(
     CTFd 走 /challenges/attempt 能拿到 correct/incorrect；GZCTF 提交接口
     只有 2xx（接受）/4xx（拒绝，正文带原因）两种结果。失败抛 RuntimeError。
     """
+    if platform == "ctfplus":
+        from zorvyn.server import ctfplus
+
+        return ctfplus.submit_flag(base_url, token, remote_id, flag)
     headers = _headers(platform, token)
     try:
         if platform == "ctfd":

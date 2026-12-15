@@ -1170,18 +1170,22 @@ class DispatcherLoop:
         if len(project.facts) > checkpoint.fact_count:
             changes.append(f"facts:{checkpoint.fact_count}->{len(project.facts)}")
         if len(project.hints) > checkpoint.hint_count:
-            changes.append(f"hints:{checkpoint.hint_count}->{len(project.hints)}")
-            new_hints = project.hints[checkpoint.hint_count :]
-            if any(
-                h.creator == "stagnation-watchdog"
-                or h.content.startswith(("[操作员反馈]", "[操作员剪枝]"))
-                for h in new_hints
-            ):
-                rotate_set = getattr(self, "_project_rotate_reason", None)
-                if rotate_set is None:
-                    rotate_set = set()
-                    self._project_rotate_reason = rotate_set
-                rotate_set.add(project.project.id)
+            new_hints = [
+                h for h in project.hints[checkpoint.hint_count :]
+                if not h.content.startswith("[budget-guard]")
+            ]
+            if new_hints:
+                changes.append(f"hints:{checkpoint.hint_count}->{len(project.hints)}")
+                if any(
+                    h.creator == "stagnation-watchdog"
+                    or h.content.startswith(("[操作员反馈]", "[操作员剪枝]"))
+                    for h in new_hints
+                ):
+                    rotate_set = getattr(self, "_project_rotate_reason", None)
+                    if rotate_set is None:
+                        rotate_set = set()
+                        self._project_rotate_reason = rotate_set
+                    rotate_set.add(project.project.id)
         if checkpoint.open_intent_count > 0 and open_intent_count == 0:
             changes.append(f"open_intents:{checkpoint.open_intent_count}->0")
         if not changes:

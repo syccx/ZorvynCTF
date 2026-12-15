@@ -151,7 +151,7 @@ export function ImportDialog({
     setSaved(null);
     fetchPlatformConfig(competitionId)
       .then((view) => {
-        if (view.platform === "none") return;
+        if (view.platform === "none" || view.platform === "ctfplus") return;
         setSaved(view);
         setPlatform(view.platform);
         setBaseUrl(view.base_url);

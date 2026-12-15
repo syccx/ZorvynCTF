@@ -75,7 +75,7 @@ export function PlatformDialog({ competitionId, open, onOpenChange }: PlatformDi
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (platform !== "none" && !baseUrl.trim().startsWith("http")) {
+    if (platform !== "none" && platform !== "ctfplus" && !baseUrl.trim().startsWith("http")) {
       toast.error(t("ch.platform.urlHint"));
       return;
     }
@@ -153,18 +153,25 @@ export function PlatformDialog({ competitionId, open, onOpenChange }: PlatformDi
                     <SelectItem value="none">{t("ch.platform.none")}</SelectItem>
                     <SelectItem value="ctfd">CTFd</SelectItem>
                     <SelectItem value="gzctf">GZCTF</SelectItem>
+                    <SelectItem value="ctfplus">CTF+ AI 评测</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
               {platform !== "none" && (
                 <>
                   <div className="space-y-2">
-                    <Label htmlFor="platform-url">{t("ch.platform.url")}</Label>
+                    <Label htmlFor="platform-url">
+                      {platform === "ctfplus" ? "评测 Run ID" : t("ch.platform.url")}
+                    </Label>
                     <Input
                       id="platform-url"
                       value={baseUrl}
                       onChange={(e) => setBaseUrl(e.target.value)}
-                      placeholder={t("ch.platform.urlHint")}
+                      placeholder={
+                        platform === "ctfplus"
+                          ? "例如 fdf7d0d3-7821-4d24-a934-8f8ec82dbf42"
+                          : t("ch.platform.urlHint")
+                      }
                       className="font-mono"
                     />
                   </div>
@@ -178,12 +185,18 @@ export function PlatformDialog({ competitionId, open, onOpenChange }: PlatformDi
                       placeholder={
                         config?.token_masked
                           ? `${t("ch.platform.tokenKeep")}（${config.token_masked}）`
-                          : t("ch.platform.tokenHint")
+                          : platform === "ctfplus"
+                            ? "ctfp_ai_...（CTF+ AI 子身份凭证）"
+                            : t("ch.platform.tokenHint")
                       }
                       className="font-mono"
                       autoComplete="off"
                     />
-                    <p className="text-[11px] text-muted-foreground/70">{t("ch.platform.tokenHint")}</p>
+                    <p className="text-[11px] text-muted-foreground/70">
+                      {platform === "ctfplus"
+                        ? "填写 CTF+ 评测子身份的 ctfp_ai_... 凭证（安全通过 stdin 传入，不落盘日志）"
+                        : t("ch.platform.tokenHint")}
+                    </p>
                   </div>
                   <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2.5">
                     <span className="text-xs">{t("ch.platform.autoSubmit")}</span>

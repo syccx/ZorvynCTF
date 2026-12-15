@@ -202,6 +202,26 @@ def _periodic_platform_sync(stop_event) -> None:
     threading.Thread(target=loop, name="platform-auto-sync", daemon=True).start()
 
 
+def _periodic_flag_autosubmit(stop_event) -> None:
+    """每 10 秒扫描开启了自动回传的未解题目，发现 Agent 产出候选 Flag 立即自动提交判题。"""
+    import logging
+    import threading
+
+    def loop() -> None:
+        while not stop_event.wait(10):
+            try:
+                from zorvyn.server.routers.ctf import sweep_auto_submit_candidates, sweep_ctfplus_runtimes
+
+                sweep_ctfplus_runtimes()
+                sweep_auto_submit_candidates()
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger("zorvyn.server.ctf").warning(
+                    "flag autosubmit sweep failed: %s", exc
+                )
+
+    threading.Thread(target=loop, name="flag-autosubmit", daemon=True).start()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     import threading
@@ -212,6 +232,7 @@ async def lifespan(app: FastAPI):
     _periodic_housekeeping(stop_event)
     _periodic_watchdog(stop_event)
     _periodic_platform_sync(stop_event)
+    _periodic_flag_autosubmit(stop_event)
     _kb_warmup()
     try:
         yield

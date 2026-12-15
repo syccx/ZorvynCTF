@@ -7,7 +7,8 @@
 ## 定位关键逻辑
 - 字符串找 "flag"/"correct"/"wrong" 交叉引用，是 90% 题目的入口。
 - 反编译看控制流：大量不透明谓词/反调试时，直接用 `gdb` 批处理断点（`gdb -batch`）观测真实执行路径比硬啃更快。
-- APK 先用 `unzip`/`strings`/脚本定位 manifest 与 native `.so`，再用 `ctf-decompile` 看 `.so` 导出函数。
+- APK 直接用已预装的 `jadx -d out app.apk` 反编译出完整 Java/Kotlin 源码，并用 `ctf-decompile` 看 native `.so` 导出函数。
+- PyInstaller 打包的 `.exe`/ELF 直接用 `/usr/local/bin/pyinstxtractor.py <file>` 解包提取 `.pyc`；异构架构二进制可用 `qemu-x86_64` / `qemu-aarch64` / `qemu-arm` 动态运行。
 
 ## 常见坑
 - 静态反编译结果有歧义时以动态为准：用 `gdb` / `ltrace` / `strace` 看真实执行路径，不要对着反编译代码脑补。
